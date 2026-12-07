@@ -13,7 +13,7 @@ public func bugPrompt(
 ) -> String {
     """
     SpacialShell internal error at \(file):\(line): \(__message)
-    Please report at https://github.com/AskAlice/alice-material/issues
+    Please report at https://github.com/AskAlice/SpacialShell-MacOS/issues
     """
 }
 

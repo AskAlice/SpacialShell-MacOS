@@ -103,7 +103,7 @@ drawn from the model, with the camera sliding between rows as you move.
   and `category-order` gives each category its own row, so a new browser window lands with the
   other browsers.
 - **Placement memory.** Windows go back to their workspace and display across restarts (displays
-  matched by UUID) — into their own tab slot: a window whose app has not reopened it waits as a
+  matched by UUID) — into their own tab slot: a window whose app has not reopened yet waits as a
   placeholder tab that opens the app when clicked — and nothing is ever left invisible: every window the shell lists is one click
   away, and parked windows are recovered after a crash.
 
@@ -120,7 +120,7 @@ drawn from the model, with the camera sliding between rows as you move.
 - **The tab bar** (top): a tab per window, drag to reorder or onto a rail row, right-click for
   Close / Float / Move to workspace, middle-click to close; plus the layout switcher.
 - **Layouts:** `Fn+Space` cycles **maximize** · **split** (an N-column sliding view) · **column** ·
-  **half** · **grid**. Draw your own in the layout editor or as `[[layout]]` blocks.
+  **half** · **grid** · **ratio**. Draw your own in the layout editor or as `[[layout]]` blocks.
 - **Resize:** drag a border, or `Fn+⌃A/D/W/S` in 5% steps that stop on 25/50/75%; `Fn+⌃=`
   balances. Sizes are kept per workspace and per layout.
 - Hold `Fn` for the cheat sheet, `Fn+Tab` for the overview, `Fn+Esc` for Zen mode.
@@ -148,7 +148,7 @@ resizes, **+⌥** reaches displays or the whole app.
 | Cycle layout / backwards | `Fn+Space` / `Fn+⇧Space` | `⌃⌥Space` / `⌃⌥⇧Space` |
 | Toggle float | `Fn+G` | `⌃⌥G` |
 | Close focused window | `Fn+Q` | `⌃⌥Q` |
-| Zen mode / overview / config file | `Fn+Esc` / `Fn+Tab` / `Fn+,` | `⌃⌥Esc` / `⌃⌥Tab` / `⌃⌥,` |
+| Zen mode / overview / Settings | `Fn+Esc` / `Fn+Tab` / `Fn+,` | `⌃⌥Esc` / `⌃⌥Tab` / `⌃⌥,` |
 
 `Fn+F` is deliberately unbound — Globe+F is Apple's full-screen shortcut. Every chord can be
 rebound in `config.toml` or Settings; see [`docs/keybindings.md`](docs/keybindings.md).

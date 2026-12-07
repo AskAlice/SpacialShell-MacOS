@@ -86,7 +86,7 @@ successor [Veshell](https://github.com/free-explorers/veshell) is its own Waylan
 ## The tiling engine
 
 Windows are always tiled and never overlap. `Fn+Space` cycles **maximize**, **split** (an
-N-column sliding view, N per workspace), **column**, **half** and **grid**.
+N-column sliding view, N per workspace), **column**, **half**, **grid** and **ratio**.
 
 ![Cycling the layouts](media/tiling-showcase.webp)
 

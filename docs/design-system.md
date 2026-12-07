@@ -118,8 +118,8 @@ committed media is documentation/PR media in `docs/media/`:
 - `Scripts/render-m2-media.py` regenerates the rendered loops/stills; new features extend it so
   the overview loop stays current. Renders must be labelled as renders, never passed off as
   captures.
-- Embedding (private repo): **only**
-  `https://github.com/AskAlice/alice-material/blob/<branch>/docs/media/<file>?raw=true`.
+- Embedding: **only**
+  `https://github.com/AskAlice/SpacialShell-MacOS/blob/<branch>/docs/media/<file>?raw=true`.
   Never `raw.githubusercontent.com`, `data:` URIs, or `?token=…` links.
 - Snapshot references under `Tests/ShellStoryTests/__Snapshots__/` are committed and double as
   PR media.
@@ -201,10 +201,9 @@ New UI **must**:
   `NSVisualEffectView` with `state: .active`.
 - Active rail tile is `accentColor.opacity(0.85)` + white glyph
   (`ScreenPanelView.swift`); spec says 18 % accent fill, glyph at 100 %.
-- Tab titles are 11.5 pt (`WorkspacePanelView.swift`); spec says 12 pt. Rail tiles 36 pt; spec 32.
+- Tab titles are 11.5 pt (`WorkspacePanelView.swift`); spec says 12 pt.
 - Half-layout glyph is `rectangle.lefthalf.filled`; spec assigns `sidebar.left`.
-- Tab overflow scrolls instead of a "+N" badge: tabs squeeze to the 88 pt floor (focused tab
-  +16 for its close button), then the row scrolls with the focused tab kept in view (#14).
+- Tab overflow scrolls instead of a "+N" badge: tabs squeeze to the 88 pt floor (91 pt floor for closable tabs with their inline close button), then the row scrolls with the focused tab kept in view (#14).
   Scrolling the panels (#121) steps on the **vertical** axis only: one step per wheel notch or
   trackpad gesture, momentum swallowed. The rail steps workspaces, the tab row steps the focused
   tab (which the row then scrolls into view), and the layout icons cycle. A **sideways** gesture
