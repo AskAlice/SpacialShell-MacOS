@@ -1,19 +1,27 @@
 import { getPreferenceValues } from "@raycast/api";
 import { execFile } from "node:child_process";
 import { accessSync, constants } from "node:fs";
+import { homedir } from "node:os";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const candidates = [
   "/Applications/SpacialShell.app/Contents/MacOS/spacialctl",
-  `${process.env.HOME}/Applications/SpacialShell.app/Contents/MacOS/spacialctl`,
+  `${homedir()}/Applications/SpacialShell.app/Contents/MacOS/spacialctl`,
   "/opt/homebrew/bin/spacialctl",
   "/usr/local/bin/spacialctl",
 ];
 
+function expandHome(path: string): string {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/")) return homedir() + path.slice(1);
+  return path;
+}
+
 function binary(): string {
   const pref = getPreferenceValues<{ spacialctl?: string }>().spacialctl?.trim();
-  for (const path of pref ? [pref, ...candidates] : candidates) {
+  for (const raw of pref ? [pref, ...candidates] : candidates) {
+    const path = expandHome(raw);
     try {
       accessSync(path, constants.X_OK);
       return path;
@@ -39,6 +47,8 @@ export interface Window {
   pid: number;
   bundleID?: string;
   isFocused: boolean;
+  isPlaceholder?: boolean;
+  seen?: boolean;
   /** #199: the window's title and its app's name (shells from #198 on). */
   title?: string;
   appName?: string;

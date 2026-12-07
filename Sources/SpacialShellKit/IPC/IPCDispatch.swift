@@ -95,6 +95,17 @@ public struct IPCDispatch: Sendable {
             case .success(let ref): return IPCReply(await run(.focusWindowRef(ref)).response(id: id))
             case .failure(let refusal): return IPCReply(.failure(id: id, refusal.message))
             }
+        case "toggle-pin" where Self.windowIDWithoutPID(request.args) != nil:
+            let rawID = Self.windowIDWithoutPID(request.args)!
+            guard let wid = WindowID(exactly: rawID) else {
+                return IPCReply(IPCRefusal.failed(.unknownWindow(WindowRef(id: 0, pid: 0))).response(id: id))
+            }
+            let matches = await wireState().screens.flatMap(\.workspaces).flatMap(\.windows).filter { $0.id == wid }
+            if matches.count > 1 {
+                return IPCReply(.failure(id: id, "toggle-pin: multiple tabs share window id \(wid); specify pid"))
+            }
+            let ref = matches.first.map { WindowRef(id: $0.id, pid: $0.pid) } ?? WindowRef(id: wid, pid: 0)
+            return IPCReply(await run(.togglePinRef(ref)).response(id: id))
         case "window-preview":
             do {
                 let ref = try Args(verb: "window-preview", values: request.args).window()
@@ -141,6 +152,7 @@ public struct IPCDispatch: Sendable {
         "focus-window": { .focusWindowRef(try $0.window()) },
         "close-window": { .closeWindowRef(try $0.window()) },
         "toggle-float": { .toggleFloatRef(try $0.window()) },
+        "toggle-pin": { .togglePinRef(try $0.windowOrFlat()) },
         "recover-window": { .recoverWindow(try $0.window()) },
         "move-window": { a in
             .moveWindowRefToWorkspace(try a.window(), try a.workspace(), follow: try a.bool("follow") ?? true)
@@ -154,6 +166,18 @@ public struct IPCDispatch: Sendable {
         "set-category": { .setWorkspaceCategory(try $0.workspace(), try $0.category()) },
         "set-split-columns": { .setSplitColumns(try $0.workspace(), try $0.int("columns")) },
     ]
+
+    /// Matches `{"id": <id>}` or `{"window": {"id": <id>}}` or `{"window": <id>}` when `pid` is
+    /// omitted so `toggle-pin` can resolve the `WindowRef` against `wireState()`.
+    private static func windowIDWithoutPID(_ args: [String: JSONValue]) -> Int? {
+        if let w = args["window"] {
+            if let id = w.intValue { return id }
+            if case .object(let obj) = w, obj["pid"] == nil, let id = obj["id"]?.intValue { return id }
+            return nil
+        }
+        if args["pid"] == nil, let id = args["id"]?.intValue { return id }
+        return nil
+    }
 
     /// Typed reads of one request's args; every miss is a `badArgs` naming the argument.
     struct Args {
@@ -170,6 +194,17 @@ public struct IPCDispatch: Sendable {
         func window(_ key: String = "window") throws -> WindowRef {
             guard let window = try window(key, optional: false) else { throw IPCRefusal.badArgs("\(verb) needs \(key)") }
             return window
+        }
+
+        /// Accepts either `{"window": {"id": n, "pid": n}}` or top-level `{"id": n, "pid": n}`
+        /// (including negative placeholder `pid`s).
+        func windowOrFlat() throws -> WindowRef {
+            if values["window"] == nil,
+               let id = values["id"]?.intValue.flatMap(WindowID.init(exactly:)),
+               let pid = values["pid"]?.intValue.flatMap(Int32.init(exactly:)) {
+                return WindowRef(id: id, pid: pid)
+            }
+            return try window()
         }
 
         /// Absent or null is nil when `optional`; anything else must be `{"id": n, "pid": n}`.

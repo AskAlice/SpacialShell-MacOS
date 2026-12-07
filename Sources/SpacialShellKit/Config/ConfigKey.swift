@@ -46,13 +46,36 @@ struct ConfigKey: Sendable {
 }
 
 extension ConfigKey {
-    /// A key only the file sets: decode the value, `clamp` it, set it. `subkeys` names a table's
-    /// own keys, for the unknown-key checker.
+    /// Upper bound on `gap` and `screen-gap`: generous for real setups, small enough that `2 * gap`
+    /// cannot invert a display's `visibleFrame`.
+    static let maxGap: Double = 250
+    /// Upper bound on `panel-width` and `panel-height`.
+    static let maxPanelDimension: Double = 500
+    /// Minimum periodic refresh interval in milliseconds so a positive typo cannot spin at 100% CPU.
+    static let minRefreshIntervalMs: Int = 50
+
+    static func validGap(_ d: Double) -> Double? {
+        d.isFinite && d >= 0 && d <= maxGap ? d : nil
+    }
+    static func clampGap(_ d: Double) -> Double {
+        d.isFinite ? min(maxGap, max(0, d)) : 0
+    }
+    static func validPanelDimension(_ d: Double) -> Double? {
+        d.isFinite && d >= 0 && d <= maxPanelDimension ? d : nil
+    }
+    static func clampPanelDimension(_ d: Double) -> Double {
+        d.isFinite ? min(maxPanelDimension, max(0, d)) : 0
+    }
+
+    /// A key only the file sets: decode the value, `normalize` / `clamp` it, set it. `subkeys`
+    /// names a table's own keys, for the unknown-key checker.
     static func key<V: Codable & Sendable>(
         _ name: String, _ path: WritableKeyPath<Config, V> & Sendable,
-        clamp: @escaping @Sendable (V) -> V = { $0 }, subkeys: Set<String>? = nil
+        clamp: @escaping @Sendable (V) -> V = { $0 },
+        normalize: (@Sendable (V) -> V?)? = nil, invalid: String? = nil,
+        subkeys: Set<String>? = nil
     ) -> ConfigKey {
-        make(name, path, override: nil, clamp: clamp, normalize: nil, invalid: nil, subkeys: subkeys)
+        make(name, path, override: nil, clamp: clamp, normalize: normalize, invalid: invalid, subkeys: subkeys)
     }
 
     /// A key the settings window can set too, as the camel-cased `SettingsOverrides` property
@@ -92,14 +115,23 @@ extension ConfigKey {
     /// A key whose unset state means something (`screen-gap` follows `gap`): absent stays nil.
     static func optional<V: Codable & Sendable>(
         _ name: String, _ path: WritableKeyPath<Config, V?> & Sendable,
-        override: WritableKeyPath<SettingsOverrides, V?> & Sendable
+        override: WritableKeyPath<SettingsOverrides, V?> & Sendable,
+        clamp: @escaping @Sendable (V) -> V = { $0 },
+        normalize: (@Sendable (V) -> V?)? = nil, invalid: String? = nil
     ) -> ConfigKey {
         let key = Name(name)
         return ConfigKey(
             name: name, property: path, subkeys: nil,
-            override: Override(camelCase(name), override) { c, v in c[keyPath: path] = v },
+            override: Override(camelCase(name), override) { c, v in c[keyPath: path] = clamp(v) },
             decode: { config, c in
-                if let v = try c.decodeIfPresent(V.self, forKey: key) { config[keyPath: path] = v }
+                guard var v = try c.decodeIfPresent(V.self, forKey: key) else { return }
+                if let normalize {
+                    guard let n = normalize(v) else {
+                        throw DecodingError.dataCorruptedError(forKey: key, in: c, debugDescription: invalid ?? "\(name) is not valid")
+                    }
+                    v = n
+                }
+                config[keyPath: path] = clamp(v)
             })
     }
 
@@ -121,14 +153,20 @@ extension Config {
     /// window to set it. `ConfigKeyTableTests` checks the table against both structs.
     static let keys: [ConfigKey] = [
         .key("keybinding-preset", \.keybindingPreset, override: \.keybindingPreset),
-        .key("gap", \.gap, override: \.gap),
-        .optional("screen-gap", \.screenGap, override: \.screenGap),
+        .key("gap", \.gap, override: \.gap, clamp: ConfigKey.clampGap,
+             normalize: ConfigKey.validGap, invalid: "gap must be between 0 and \(Int(ConfigKey.maxGap))"),
+        .optional("screen-gap", \.screenGap, override: \.screenGap, clamp: ConfigKey.clampGap,
+                  normalize: ConfigKey.validGap, invalid: "screen-gap must be between 0 and \(Int(ConfigKey.maxGap))"),
         .key("default-layout", \.defaultLayout, override: \.defaultLayout),
-        .key("ax-timeout-ms", \.axTimeoutMs),
-        .key("refresh-interval-ms", \.refreshIntervalMs),
+        .key("ax-timeout-ms", \.axTimeoutMs,
+             normalize: { $0 > 0 ? $0 : nil }, invalid: "ax-timeout-ms must be positive"),
+        .key("refresh-interval-ms", \.refreshIntervalMs, clamp: { max(ConfigKey.minRefreshIntervalMs, $0) },
+             normalize: { $0 > 0 ? $0 : nil }, invalid: "refresh-interval-ms must be positive"),
         .key("start-at-login", \.startAtLogin, override: \.startAtLogin),
-        .key("panel-width", \.panelWidth, override: \.panelWidth),
-        .key("panel-height", \.panelHeight, override: \.panelHeight),
+        .key("panel-width", \.panelWidth, override: \.panelWidth, clamp: ConfigKey.clampPanelDimension,
+             normalize: ConfigKey.validPanelDimension, invalid: "panel-width must be between 0 and \(Int(ConfigKey.maxPanelDimension))"),
+        .key("panel-height", \.panelHeight, override: \.panelHeight, clamp: ConfigKey.clampPanelDimension,
+             normalize: ConfigKey.validPanelDimension, invalid: "panel-height must be between 0 and \(Int(ConfigKey.maxPanelDimension))"),
         .key("rail-side", \.railSide, override: \.railSide),
         .key("tab-sizing", \.tabSizing, override: \.tabSizing),
         .key("tab-style", \.tabStyle, override: \.tabStyle),
@@ -161,7 +199,8 @@ extension Config {
              normalize: HexColor.normalize, invalid: "panel-color must be \"system\" or #RRGGBB"),
         // Clamped rather than refused: an out-of-range opacity is a typo, not a reason to reject
         // the whole config and fall back to defaults the user never asked for.
-        .key("panel-opacity", \.panelOpacity, clamp: { min(1, max(0, $0)) }),
+        .key("panel-opacity", \.panelOpacity, clamp: { min(1, max(0, $0)) },
+             normalize: { $0.isFinite ? $0 : nil }, invalid: "panel-opacity must be a finite number"),
         .key("app-categories", \.appCategories),
         .key("workspace", \.workspaces, subkeys: ConfigKey.names(WorkspaceSeed.CodingKeys.self)),
         layoutsKey,

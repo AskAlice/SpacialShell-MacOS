@@ -56,6 +56,7 @@ import SpacialShellProtocol
             ("focus-window", ["window": window(a)], .focusWindowRef(a)),
             ("close-window", ["window": window(a)], .closeWindowRef(a)),
             ("toggle-float", ["window": window(a)], .toggleFloatRef(a)),
+            ("toggle-pin", ["window": window(a)], .togglePinRef(a)),
             ("recover-window", ["window": window(a)], .recoverWindow(a)),
             ("move-window", ["window": window(a), "workspace": .string(ws.uuidString)],
              .moveWindowRefToWorkspace(a, ws, follow: true)),

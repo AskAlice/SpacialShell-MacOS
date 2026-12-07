@@ -37,6 +37,43 @@ public struct WireState: Codable, Equatable, Sendable {
         /// #199: the window's title and its app's name, for clients that find a window by them.
         public var title: String? = nil
         public var appName: String? = nil
+        /// #243: false on an unseen placeholder so clients can hide stale/unseen slots.
+        public var seen: Bool = true
+
+        public init(
+            id: WindowID, pid: Int32, bundleID: String? = nil, isFocused: Bool,
+            isFloating: Bool, isHidden: Bool, isFullscreen: Bool, isOffSpace: Bool,
+            isParked: Bool, frame: [Double]? = nil, isPlaceholder: Bool? = nil,
+            isPinned: Bool? = nil, title: String? = nil, appName: String? = nil,
+            seen: Bool = true
+        ) {
+            self.id = id; self.pid = pid; self.bundleID = bundleID
+            self.isFocused = isFocused; self.isFloating = isFloating
+            self.isHidden = isHidden; self.isFullscreen = isFullscreen
+            self.isOffSpace = isOffSpace; self.isParked = isParked
+            self.frame = frame; self.isPlaceholder = isPlaceholder
+            self.isPinned = isPinned; self.title = title
+            self.appName = appName; self.seen = seen
+        }
+
+        public init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            id = try c.decode(WindowID.self, forKey: .id)
+            pid = try c.decode(Int32.self, forKey: .pid)
+            bundleID = try c.decodeIfPresent(String.self, forKey: .bundleID)
+            isFocused = try c.decode(Bool.self, forKey: .isFocused)
+            isFloating = try c.decode(Bool.self, forKey: .isFloating)
+            isHidden = try c.decode(Bool.self, forKey: .isHidden)
+            isFullscreen = try c.decode(Bool.self, forKey: .isFullscreen)
+            isOffSpace = try c.decode(Bool.self, forKey: .isOffSpace)
+            isParked = try c.decode(Bool.self, forKey: .isParked)
+            frame = try c.decodeIfPresent([Double].self, forKey: .frame)
+            isPlaceholder = try c.decodeIfPresent(Bool.self, forKey: .isPlaceholder)
+            isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned)
+            title = try c.decodeIfPresent(String.self, forKey: .title)
+            appName = try c.decodeIfPresent(String.self, forKey: .appName)
+            seen = try c.decodeIfPresent(Bool.self, forKey: .seen) ?? true
+        }
     }
     public struct WorkspaceDTO: Codable, Equatable, Sendable {
         public var id: UUID
@@ -104,18 +141,24 @@ public struct WireState: Codable, Equatable, Sendable {
                     return WorkspaceDTO(id: ws.id, name: ws.name, symbol: ws.symbol, layout: ws.layout.rawValue,
                                  pinned: ws.pinned, isActive: i == s.activeIndex, windowCount: ws.windows.count,
                                  windows: ws.windows.map { w in
-                                     WindowDTO(id: w.id, pid: w.pid, bundleID: world.placeholders[w]?.bundleID ?? bundleIDs[w],
-                                               isFocused: world.focus.window == w,
-                                               isFloating: ws.floating.contains(w),
-                                               isHidden: world.hidden.contains(w),
-                                               isFullscreen: world.fullscreen.contains(w),
-                                               isOffSpace: world.offSpace.contains(w),
-                                               isParked: parked.contains(w),
-                                               frame: observed[w].map { [$0.minX, $0.minY, $0.width, $0.height] },
-                                               isPlaceholder: w.isPlaceholder ? true : nil,
-                                               isPinned: world.pinnedTabs.contains(w) ? true : nil,
-                                               title: titles[w].flatMap { $0.isEmpty ? nil : $0 },
-                                               appName: appNames[w.pid])
+                                     let rawTitle = titles[w]
+                                     let phTitle = world.placeholders[w]?.title
+                                     let resolvedTitle: String? = if let t = rawTitle, !t.isEmpty { t }
+                                         else if let t = phTitle, !t.isEmpty { t }
+                                         else { nil }
+                                     return WindowDTO(id: w.id, pid: w.pid, bundleID: world.placeholders[w]?.bundleID ?? bundleIDs[w],
+                                                      isFocused: world.focus.window == w,
+                                                      isFloating: ws.floating.contains(w),
+                                                      isHidden: world.hidden.contains(w),
+                                                      isFullscreen: world.fullscreen.contains(w),
+                                                      isOffSpace: world.offSpace.contains(w),
+                                                      isParked: parked.contains(w),
+                                                      frame: observed[w].map { [$0.minX, $0.minY, $0.width, $0.height] },
+                                                      isPlaceholder: w.isPlaceholder ? true : nil,
+                                                      isPinned: world.pinnedTabs.contains(w) ? true : nil,
+                                                      title: resolvedTitle,
+                                                      appName: appNames[w.pid],
+                                                      seen: !w.isPlaceholder)
                                  },
                                  title: title)
                 })
@@ -150,8 +193,11 @@ public struct WireState: Codable, Equatable, Sendable {
     /// `index` (1-based) counts in. `first` takes the focused window if it matches, else one in the
     /// focused display's shown row, else the first listed. Placeholders (#128) are never matched.
     public func findWindow(app: String?, title: String?, index: Int?, first: Bool) -> Result<WindowRef, FindWindowRefusal> {
-        let app = app?.trimmingCharacters(in: .whitespaces).lowercased(), title = title?.lowercased()
-        guard (app?.isEmpty == false) || (title?.isEmpty == false) else {
+        let trimmedApp = app?.trimmingCharacters(in: .whitespaces).lowercased()
+        let app: String? = if let a = trimmedApp, !a.isEmpty { a } else { nil }
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespaces).lowercased()
+        let title: String? = if let t = trimmedTitle, !t.isEmpty { t } else { nil }
+        guard app != nil || title != nil else {
             return .failure(FindWindowRefusal("focus-window needs --app, --title, or a window id"))
         }
         if index != nil && first { return .failure(FindWindowRefusal("--index and --first cannot be used together")) }
@@ -165,7 +211,7 @@ public struct WireState: Codable, Equatable, Sendable {
                         let ok = name.contains(app) || bundle == app || bundle.hasSuffix("." + app) || String(w.pid) == app
                         if !ok { continue }
                     }
-                    if let title, !title.isEmpty, !(w.title?.lowercased().contains(title) ?? false) { continue }
+                    if let title, !(w.title?.lowercased().contains(title) ?? false) { continue }
                     let label = [w.appName ?? w.bundleID ?? "pid \(w.pid)", w.title ?? "untitled",
                                  "\(row + 1) \(ws.title ?? ws.name)"].joined(separator: " · ")
                     hits.append(Hit(ref: WindowRef(id: w.id, pid: w.pid), label: label, focused: w.isFocused,

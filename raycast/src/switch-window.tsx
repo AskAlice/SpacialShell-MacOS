@@ -16,6 +16,10 @@ interface Row {
   focused: boolean;
 }
 
+function escapeMarkdownAlt(text: string): string {
+  return text.replace(/[\\[\]]/g, "\\$&").replace(/[\r\n]+/g, " ");
+}
+
 export default function SwitchWindow() {
   const [state, setState] = useState<State>();
   const [error, setError] = useState<string>();
@@ -28,15 +32,17 @@ export default function SwitchWindow() {
     .sort((a, b) => Number(b.isFocused) - Number(a.isFocused))
     .flatMap((screen) =>
       screen.workspaces.flatMap((ws, i) =>
-        (ws.windows ?? []).map((w) => ({
-          key: `${w.id}@${w.pid}`,
-          id: w.id,
-          pid: w.pid,
-          title: w.title || w.appName || "Untitled",
-          app: w.appName ?? w.bundleID ?? `pid ${w.pid}`,
-          workspace: `${i + 1} ${ws.title ?? ws.name}`,
-          focused: w.isFocused,
-        })),
+        (ws.windows ?? [])
+          .filter((w) => !(w.isPlaceholder && w.seen === false))
+          .map((w) => ({
+            key: `${w.id}@${w.pid}`,
+            id: w.id,
+            pid: w.pid,
+            title: w.title || w.appName || "Untitled",
+            app: w.appName ?? w.bundleID ?? `pid ${w.pid}`,
+            workspace: `${i + 1} ${ws.title ?? ws.name}`,
+            focused: w.isFocused,
+          })),
       ),
     );
 
@@ -70,7 +76,7 @@ export default function SwitchWindow() {
           keywords={[r.app, r.workspace]}
           detail={
             <List.Item.Detail
-              markdown={previews[r.key] ? `![${r.title}](${encodeURI("file://" + previews[r.key])})` : undefined}
+              markdown={previews[r.key] ? `![${escapeMarkdownAlt(r.title)}](${encodeURI("file://" + previews[r.key])})` : undefined}
               metadata={
                 <List.Item.Detail.Metadata>
                   <List.Item.Detail.Metadata.Label title="App" text={r.app} />

@@ -32,24 +32,72 @@ public final class IPCServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "sh.emu.SpacialShell.ipc")
     private var listenFD: Int32 = -1
     private var acceptSource: (any DispatchSourceRead)?
-    private var readers: [Int32: (source: any DispatchSourceRead, framer: LineFramer)] = [:]
+    private var readers: [Int32: Connection] = [:]
     private var subscribers: Set<Int32> = []
     /// The last snapshot `publish` accepted: the next diff's base and a new subscriber's baseline.
     private var lastSnapshot: ShellSnapshot?
     /// Kernel buffer per subscriber — the whole queue a slow client gets before it is dropped.
     private let subscriberSendBuffer: Int32
+    /// Max time a non-subscriber response write may sit with zero forward progress before drop.
+    private let writeTimeout: TimeInterval
+
+    private final class FDBox: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock(initialState: 1)
+        let fd: Int32
+        init(_ fd: Int32) { self.fd = fd }
+        func retain() { lock.withLock { $0 += 1 } }
+        func release() {
+            let shouldClose = lock.withLock { count -> Bool in
+                count -= 1
+                return count == 0
+            }
+            if shouldClose { close(fd) }
+        }
+    }
+
+    private final class Connection {
+        let fdBox: FDBox
+        let readSource: any DispatchSourceRead
+        var framer = LineFramer()
+        var pendingWrites: [(data: Data, offset: Int, afterSend: (@Sendable () -> Void)?)] = []
+        var writeSource: (any DispatchSourceWrite)?
+        var writeTimer: (any DispatchSourceTimer)?
+
+        init(fdBox: FDBox, readSource: any DispatchSourceRead) {
+            self.fdBox = fdBox
+            self.readSource = readSource
+        }
+
+        func cancelWriteMachinery() {
+            writeTimer?.cancel()
+            writeTimer = nil
+            writeSource?.cancel()
+            writeSource = nil
+        }
+
+        func cancelAll() -> [(@Sendable () -> Void)] {
+            cancelWriteMachinery()
+            readSource.cancel()
+            let callbacks = pendingWrites.compactMap(\.afterSend)
+            pendingWrites.removeAll()
+            return callbacks
+        }
+    }
 
     public init(path: String = IPCProtocol.defaultSocketPath(), subscriberSendBuffer: Int32 = 1 << 20,
+         writeTimeout: TimeInterval = 1.0,
          reply: @escaping @Sendable (IPCRequest) async -> IPCReply) {
         self.path = path
         self.subscriberSendBuffer = subscriberSendBuffer
+        self.writeTimeout = writeTimeout
         self.handle = reply
     }
 
     /// A handler with nothing to do after its reply.
     public convenience init(path: String = IPCProtocol.defaultSocketPath(), subscriberSendBuffer: Int32 = 1 << 20,
+                            writeTimeout: TimeInterval = 1.0,
                             handle: @escaping @Sendable (IPCRequest) async -> IPCResponse) {
-        self.init(path: path, subscriberSendBuffer: subscriberSendBuffer) { IPCReply(await handle($0)) }
+        self.init(path: path, subscriberSendBuffer: subscriberSendBuffer, writeTimeout: writeTimeout) { IPCReply(await handle($0)) }
     }
 
     /// True when something accepts a connection at `path` — a running shell. A stale file (the
@@ -90,6 +138,7 @@ public final class IPCServer: @unchecked Sendable {
         guard var addr = Self.socketAddress(path) else { throw POSIXError(.ENAMETOOLONG) }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -101,6 +150,7 @@ public final class IPCServer: @unchecked Sendable {
         listenFD = fd
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setEventHandler { [weak self] in self?.acceptOne() }
+        source.setCancelHandler { close(fd) }
         source.resume()
         acceptSource = source
         Self.log.info("ipc listening at \(self.path, privacy: .public)")
@@ -108,45 +158,59 @@ public final class IPCServer: @unchecked Sendable {
 
     public func stop() {
         queue.sync {
-            acceptSource?.cancel(); acceptSource = nil
-            // The cancel handler closes each fd (#157): closing here too hit whatever reused the number.
-            for (_, r) in readers { r.source.cancel() }
+            acceptSource?.cancel()
+            acceptSource = nil
+            listenFD = -1
+            // Cancel handlers close listenFD and each client fd (#157, #244) after kqueue
+            // deregistration finishes, so nothing closes a reused descriptor number.
+            var callbacks: [(@Sendable () -> Void)] = []
+            for (_, conn) in readers {
+                callbacks.append(contentsOf: conn.cancelAll())
+            }
             readers = [:]
             subscribers = []
-            if listenFD >= 0 { close(listenFD); listenFD = -1 }
             unlink(path)
+            for cb in callbacks { cb() }
         }
     }
 
     // MARK: queue only
 
     private func acceptOne() {
-        let fd = accept(listenFD, nil, nil)
-        guard fd >= 0 else { return }
-        var one: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        source.setEventHandler { [weak self] in self?.readSome(fd) }
-        source.setCancelHandler { close(fd) }
-        // The registration is what makes the connection live: `readSome` and `send` both refuse
-        // fds they don't know. (Regression guard: an "autofix" once deleted this line while adding
-        // SO_NOSIGPIPE above, which turned every spacialctl call into an eternal hang —
-        // `IPCServerTests.roundTrip` pins it, with a recv timeout so the failure is loud.)
-        readers[fd] = (source, LineFramer())
-        source.resume()
+        while listenFD >= 0 {
+            let fd = accept(listenFD, nil, nil)
+            guard fd >= 0 else { return }
+            var one: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            let fdBox = FDBox(fd)
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            source.setEventHandler { [weak self] in self?.readSome(fd) }
+            source.setCancelHandler { fdBox.release() }
+            // The registration is what makes the connection live: `readSome` and `send` both refuse
+            // fds they don't know. (Regression guard: an "autofix" once deleted this line while adding
+            // SO_NOSIGPIPE above, which turned every spacialctl call into an eternal hang —
+            // `IPCServerTests.roundTrip` pins it, with a recv timeout so the failure is loud.)
+            readers[fd] = Connection(fdBox: fdBox, readSource: source)
+            source.resume()
+        }
     }
 
     private func readSome(_ fd: Int32) {
         var buf = [UInt8](repeating: 0, count: 8192)
         let n = read(fd, &buf, buf.count)
+        if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { return }
         guard n > 0 else { return dropConnection(fd) }
-        guard var entry = readers[fd] else { return }
-        let outcome = entry.framer.push(Data(buf[0..<n]))
-        readers[fd] = entry
+        guard let conn = readers[fd] else { return }
+        guard !subscribers.contains(fd) else { return }
+        let outcome = conn.framer.push(Data(buf[0..<n]))
         guard case .lines(let lines) = outcome else { return dropConnection(fd) }
         for line in lines {
             let request = try? IPCCodec.decoder.decode(IPCRequest.self, from: line)
-            if let request, request.cmd == "subscribe" { subscribe(fd, id: request.id); continue }
+            if let request, request.cmd == "subscribe" {
+                subscribe(fd, id: request.id)
+                return
+            }
             Task { [handle] in
                 // #148: one root span per request. `cmd` is one of a handful of verbs; the args
                 // (a command name at most) are not recorded.
@@ -165,16 +229,82 @@ public final class IPCServer: @unchecked Sendable {
     private nonisolated func send(_ response: IPCResponse, to fd: Int32, then: (@Sendable () -> Void)? = nil) {
         let data = try? IPCCodec.line(response)
         queue.async {
-            defer { then?() }
-            guard let data, self.readers[fd] != nil else { return }
-            if self.subscribers.contains(fd) { return self.writeOrDrop(data, to: fd) }
-            _ = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+            guard let data, let conn = self.readers[fd] else {
+                then?()
+                return
+            }
+            if self.subscribers.contains(fd) {
+                self.writeOrDrop(data, to: fd)
+                then?()
+                return
+            }
+            conn.pendingWrites.append((data: data, offset: 0, afterSend: then))
+            self.flushWrites(fd)
         }
+    }
+
+    private func flushWrites(_ fd: Int32) {
+        guard let conn = readers[fd], !subscribers.contains(fd) else { return }
+        var madeProgress = false
+        while !conn.pendingWrites.isEmpty {
+            let current = conn.pendingWrites[0]
+            let remaining = current.data.count - current.offset
+            let n = current.data.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                return write(fd, base.advanced(by: current.offset), remaining)
+            }
+            if n > 0 {
+                madeProgress = true
+                let newOffset = current.offset + n
+                if newOffset >= current.data.count {
+                    conn.pendingWrites.removeFirst()
+                    current.afterSend?()
+                    guard readers[fd] != nil else { return }
+                } else {
+                    conn.pendingWrites[0].offset = newOffset
+                }
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break
+            } else {
+                dropConnection(fd)
+                return
+            }
+        }
+        if conn.pendingWrites.isEmpty {
+            conn.cancelWriteMachinery()
+        } else if conn.writeSource == nil {
+            conn.fdBox.retain()
+            let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+            ws.setEventHandler { [weak self] in self?.flushWrites(fd) }
+            ws.setCancelHandler { [fdBox = conn.fdBox] in fdBox.release() }
+            conn.writeSource = ws
+            ws.resume()
+            armWriteTimer(fd, on: conn)
+        } else if madeProgress {
+            armWriteTimer(fd, on: conn)
+        }
+    }
+
+    private func armWriteTimer(_ fd: Int32, on conn: Connection) {
+        conn.writeTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + writeTimeout)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.readers[fd] === conn else { return }
+            Self.log.info("ipc client dropped (write stalled)")
+            self.dropConnection(fd)
+        }
+        conn.writeTimer = timer
+        timer.resume()
     }
 
     private func dropConnection(_ fd: Int32) {
         subscribers.remove(fd)
-        readers.removeValue(forKey: fd)?.source.cancel()
+        guard let conn = readers.removeValue(forKey: fd) else { return }
+        let callbacks = conn.cancelAll()
+        for cb in callbacks { cb() }
     }
 
     // MARK: subscribe (#117)
@@ -186,7 +316,12 @@ public final class IPCServer: @unchecked Sendable {
             if let last = self.lastSnapshot, snapshot.generation <= last.generation { return }
             let previous = self.lastSnapshot
             self.lastSnapshot = snapshot
-            guard let previous, !self.subscribers.isEmpty else { return }
+            guard !self.subscribers.isEmpty else { return }
+            guard let previous else {
+                guard let line = try? IPCCodec.line(ShellEvents.baseline(snapshot)) else { return }
+                for fd in self.subscribers { self.writeOrDrop(line, to: fd) }
+                return
+            }
             var data = Data()
             for event in ShellEvents.diff(from: previous, to: snapshot) {
                 if let line = try? IPCCodec.line(event) { data.append(line) }
@@ -200,8 +335,8 @@ public final class IPCServer: @unchecked Sendable {
         let span = Telemetry.tracer().spanBuilder(spanName: "ipc.request").setNoParent().startSpan()
         span.setAttribute(key: "ipc.cmd", value: "subscribe")
         defer { span.end() }
-        guard readers[fd] != nil, !subscribers.contains(fd) else { return }
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        guard let conn = readers[fd], !subscribers.contains(fd) else { return }
+        conn.cancelWriteMachinery()
         var size = subscriberSendBuffer
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, socklen_t(MemoryLayout.size(ofValue: size)))
         subscribers.insert(fd)

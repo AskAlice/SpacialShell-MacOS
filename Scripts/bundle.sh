@@ -38,15 +38,25 @@ install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS
 #   4. SpacialShell Dev      — self-signed; see Scripts/README for the one-liner that makes it
 #   5. ad-hoc, with a warning
 #
-# Queried without `find-identity -v`: a self-signed root reports CSSMERR_TP_NOT_TRUSTED and is
-# filtered out by -v, yet signs perfectly well. Trust governs Gatekeeper verification, not signing.
+# Prefer valid identities (`-v`) first so an expired/revoked Apple certificate never beats a live
+# one; fall back to `find-identity` without `-v` so a self-signed "SpacialShell Dev" root (which
+# reports `(CSSMERR_TP_NOT_TRUSTED)` after the closing quote) is matched as documented. Trust
+# governs Gatekeeper verification, not signing.
 # Resolves a name prefix to a SHA-1 hash, and signs by hash rather than by name. Two certificates
 # can share a common name — renewing a Developer ID gives you exactly that — and `codesign --sign`
 # on an ambiguous name fails outright, which is a confusing way to discover you renewed something.
 identity_hashes() {
-    security find-identity -v -p codesigning 2>/dev/null \
+    valid=$(security find-identity -v -p codesigning 2>/dev/null \
         | sed -n 's/^ *[0-9]*) \([0-9A-F][0-9A-F]*\) "\(.*\)"$/\1 \2/p' \
-        | grep -F " $1" | cut -d" " -f1
+        | grep -F " $1" | cut -d" " -f1 | awk '!seen[$0]++')
+    if [ -n "$valid" ]; then
+        printf "%s\n" "$valid"
+    else
+        security find-identity -p codesigning 2>/dev/null \
+            | sed -n -e 's/ (CSSMERR_TP_NOT_TRUSTED)$//' \
+                -e 's/^ *[0-9]*) \([0-9A-F][0-9A-F]*\) "\(.*\)"$/\1 \2/p' \
+            | grep -F " $1" | cut -d" " -f1 | awk '!seen[$0]++'
+    fi
 }
 
 PINNED=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' Scripts/sign-identity 2>/dev/null | head -1 | tr -d '[:space:]')
