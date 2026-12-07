@@ -188,6 +188,67 @@ private struct Ticking: NSViewRepresentable {
         #expect(narrow.size.width <= 1024 - 48 - 2 * CheatSheetView.sideMargin)
     }
 
+    @Test func tabCloseButtonsAreAlwaysVisibleAndNeverOverlapText() {
+        let cases: [(name: String, size: CGSize, state: ScreenShellState, sizing: TabSizing, style: TabStyle, expectedClose: Int)] = [
+            ("one-tab", Stories.barGeometry, Stories.tabs([Stories.tab(1, focused: true)], layout: .maximize), .fit, .full, 1),
+            ("five-tabs", Stories.barGeometry, Stories.tabs([Stories.tab(1, focused: true), Stories.tab(2), Stories.tab(3), Stories.tab(4), Stories.tab(6)]), .fit, .full, 5),
+            ("long-names", Stories.barGeometry, Stories.tabs([Stories.tab(5, focused: true), Stories.tab(5, window: 1), Stories.tab(5, window: 2), Stories.tab(5, window: 3)]), .fit, .full, 4),
+            ("long-title", Stories.barGeometry, Stories.tabs([
+                Stories.tab(4, focused: true, title: "Re: Quarterly planning — the long thread everyone was copied on (37 messages)"),
+                Stories.tab(1, title: "developer.apple.com/documentation/applicationservices/axuielement_h/1462085-axuielementcopyattributevalue"),
+                Stories.tab(3, title: "zsh"),
+            ]), .fit, .full, 3),
+            ("style-name", Stories.barGeometry, Stories.tabs([
+                Stories.tab(3, focused: true, title: "~/code/spacial-shell — zsh"),
+                Stories.tab(1, title: "Pull requests · AskAlice/SpacialShell-MacOS"),
+            ]), .fit, .name, 2),
+            ("style-icon", Stories.barGeometry, Stories.tabs([
+                Stories.tab(3, focused: true, title: "~/code/spacial-shell — zsh"),
+                Stories.tab(1, title: "Pull requests · AskAlice/SpacialShell-MacOS"),
+            ]), .fit, .icon, 2),
+            ("pinned-and-placeholders", Stories.barGeometry, Stories.tabs([
+                Stories.tab(3, focused: true, title: "~/code/spacial-shell — zsh", pinned: true),
+                Stories.placeholder(4, title: "Inbox", pinned: true),
+                Stories.placeholder(2, title: "Scratch"),
+                Stories.tab(2, floating: true, title: "Groceries"),
+            ]), .fit, .full, 3),   // 2 live tabs + 1 unpinned placeholder close; 1 pinned placeholder does not
+            ("six-tabs-floor", CGSize(width: 800, height: 34), Stories.tabs(
+                (1...6).map { Stories.tab(Int32(($0 % 6) + 1), window: $0, focused: $0 == 1) }, layout: .column), .fit, .full, 6),
+            ("equal-narrow-long", CGSize(width: 600, height: 34), Stories.tabs([
+                Stories.tab(4, focused: true, title: "Re: Quarterly planning — the long thread everyone was copied on"),
+                Stories.tab(1, title: "developer.apple.com/documentation/applicationservices/axuielement"),
+                Stories.tab(3, title: "~/code/spacial-shell — zsh"),
+            ]), .equal, .full, 3),
+        ]
+
+        for c in cases {
+            var measuredTexts: [CGRect] = []
+            var measuredClose: [CGRect] = []
+            let story = Story(
+                name: "measure-\(c.name)",
+                size: c.size,
+                view: AnyView(WorkspacePanelView(
+                    state: c.state, metaFor: Stories.meta, sizing: c.sizing, style: c.style, send: { _ in },
+                    onMeasure: { texts, close in
+                        measuredTexts = texts
+                        measuredClose = close
+                    })),
+                truncates: true)
+            _ = host(story, appearance: .aqua)
+            #expect(measuredClose.count == c.expectedClose,
+                    "\(c.name): expected \(c.expectedClose) visible × buttons, got \(measuredClose.count)")
+            for btn in measuredClose {
+                #expect(abs(btn.width - 16) < 0.5 && abs(btn.height - 16) < 0.5,
+                        "\(c.name): × button squeezed or clipped to \(btn.size)")
+                for txt in measuredTexts {
+                    let overlap = btn.intersection(txt)
+                    let overlaps = !overlap.isNull && overlap.width > 0.5 && overlap.height > 0.5
+                    #expect(!overlaps, "\(c.name): × button \(btn) overlaps text \(txt)")
+                }
+            }
+        }
+    }
+
     @Test(arguments: ["light", "dark"])
     func storiesRenderCleanly(mode: String) {
         let appearance: NSAppearance.Name = mode == "dark" ? .darkAqua : .aqua

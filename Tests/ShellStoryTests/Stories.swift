@@ -540,8 +540,8 @@ enum Stories {
                          tab(1, title: "developer.apple.com/documentation/applicationservices/axuielement_h/1462085-axuielementcopyattributevalue"),
                          tab(3, title: "zsh")]),
             metaFor: meta, sizing: .fit, send: send), truncates: true)
-        // #180: an unfocused tab under the pointer shows its close button over the end of its
-        // title; every tab keeps its width.
+        // Every closable tab shows its inline × without overlapping text; hovering an unfocused
+        // tab's × lights its circular fill just like the focused tab's.
         let hoverRow = [tab(3, focused: true, title: "~/code/spacial-shell — zsh"),
                         tab(4, title: "Inbox — 3 unread"), tab(2)]
         add("bar-hover-close", barGeometry, WorkspacePanelView(

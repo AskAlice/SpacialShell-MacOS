@@ -22,28 +22,36 @@ struct WorkspacePanelView: View {
     var hoverPreview: SpacialShellProtocol.WindowRef? = nil
     /// Stories only: draw this tab's × as under the pointer (#180).
     var closeHoverPreview: SpacialShellProtocol.WindowRef? = nil
+    /// Tests only: when set, reports the rendered frames of tab labels and close buttons in bar space.
+    var onMeasure: ((_ texts: [CGRect], _ closeButtons: [CGRect]) -> Void)? = nil
 
     /// Where a dragged tab would land, while it is being dragged.
-    private enum DropSlot: Equatable {
+    enum DropSlot: Equatable {
         case before(SpacialShellProtocol.WindowRef)
         case endOfRow
     }
 
+    /// Only clears `current` when `target` is still the active drop slot — SwiftUI can deliver the
+    /// previous tab's `isTargeted(false)` after the next tab's `isTargeted(true)`.
+    static func updatedDropSlot(_ current: DropSlot?, target: DropSlot, isTargeted over: Bool) -> DropSlot? {
+        if over { return target }
+        return current == target ? nil : current
+    }
+
     @State private var dropSlot: DropSlot?
-    /// The tab under the pointer: it shows its close button (#180).
-    @State private var hoveredTab: SpacialShellProtocol.WindowRef?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// The narrowest a tab gets: the design system's tab-width floor (88 pt, "tab width 88–220").
-    /// That is 16 pt icon + 5 spacing + 2×9 padding, leaving ~49 pt — seven or eight characters of
-    /// 11.5 pt text, enough to tell "Terminal" from "Mail". Tabs squeeze toward it before anything
-    /// else happens; past it the row scrolls instead of truncating names to "…" (#14).
+    /// The narrowest a tab without a close button gets (pinned placeholder): the design system's
+    /// 88 pt floor ("tab width 88–220"). Every closable tab also carries an inline 16 pt close
+    /// button so `×` is always visible and never overlaps the title; 91 pt keeps titles readable
+    /// while all six tabs (and the sixth tab's `×`) still fit in an 800 pt bar (575 pt tab viewport)
+    /// before scrolling (#14).
     static let minTabWidth: CGFloat = 88
-    /// The focused tab also carries its close button (16 pt hit circle + 5 spacing), and a semibold
-    /// name; without this it would be the one tab you can't read — "Ter…".
-    /// An icon-only tab (#116) has no text to keep readable: its floor is the icon and padding.
+    static let minClosableTabWidth: CGFloat = 91
+    /// An icon-only tab (#116) has no text: its floor is the icon, padding, and inline close button.
     private func minWidth(_ tab: WindowTabItem) -> CGFloat {
-        (style == .icon ? Self.minIconTabWidth : Self.minTabWidth) + (tab.isFocused ? 21 : 0)
+        if style == .icon { return Self.minIconTabWidth + (tab.canClose ? 21 : 0) }
+        return tab.canClose ? Self.minClosableTabWidth : Self.minTabWidth
     }
     static let minIconTabWidth: CGFloat = 34
     /// The design system's tab-width ceiling: a long title truncates, it does not take the bar.
@@ -84,6 +92,10 @@ struct WorkspacePanelView: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .coordinateSpace(name: "workspaceBar")
+        .onPreferenceChange(TabGeometryPreference.self) { geo in
+            onMeasure?(geo.texts, geo.closeButtons)
+        }
         .background(chrome)
         .overlay(alignment: .bottom) { Rectangle().fill(.separator).frame(height: 1).opacity(0.6) }
     }
@@ -132,7 +144,7 @@ struct WorkspacePanelView: View {
                 send(appDrop(dropped.ref) ?? state.endOfRowDrop(dropped.ref))
                 return true
             } isTargeted: { over in
-                dropSlot = over ? .endOfRow : nil
+                dropSlot = Self.updatedDropSlot(dropSlot, target: .endOfRow, isTargeted: over)
             }
     }
 
@@ -147,39 +159,68 @@ struct WorkspacePanelView: View {
             if sizing == .equal { Spacer(minLength: 0) }
             if let icon {
                 Image(nsImage: icon).resizable().frame(width: 16, height: 16)
+                    .fixedSize()
+                    .layoutPriority(1)
                     // #126: on the icon's corner, as the Dock draws a badge; beside the name without one.
                     .overlay(alignment: .topTrailing) {
                         if tab.wantsAttention { AttentionDot().offset(x: 2, y: -2) }
                     }
             } else if tab.wantsAttention {
-                AttentionDot()
+                AttentionDot().fixedSize().layoutPriority(1)
             }
             if style != .icon || icon == nil {
-                // #175: a title that doesn't fit keeps its beginning and ends in "…", as an app
-                // name always has; the whole title is in the tooltip (#116).
+                // #175: a title that doesn't fit keeps its beginning and ends in "…", truncating
+                // cleanly before the inline badges and close button so `×` never overlaps text.
                 Text(titled ? tab.title : meta.name)
                     .font(.system(size: 11.5, weight: tab.isFocused ? .semibold : .regular))
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .frame(minWidth: 0)
+                    .background {
+                        if onMeasure != nil {
+                            GeometryReader { g in
+                                Color.clear.preference(
+                                    key: TabGeometryPreference.self,
+                                    value: .init(texts: [g.frame(in: .named("workspaceBar"))], closeButtons: []))
+                            }
+                        }
+                    }
             }
             if tab.isPinned {
                 // #129: pinned — kept, as a placeholder, when its window closes.
                 Image(systemName: "pin.circle.fill").symbolRenderingMode(.hierarchical).font(.system(size: 12))
+                    .fixedSize().layoutPriority(1)
             }
             if tab.isFloating {
                 Image(systemName: "pin.fill").font(.system(size: 8)).opacity(0.6)
+                    .fixedSize().layoutPriority(1)
             }
             if tab.isFullscreen {
                 Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 8, weight: .semibold)).opacity(0.6)
+                    .fixedSize().layoutPriority(1)
             } else if tab.isOffSpace && !tab.isHidden {
                 // #55: "elsewhere", not "put away" — hidden already reads as dimmed, and a
                 // fullscreen window is on its own Space by definition, so its marker says it.
                 Image(systemName: "macwindow.on.rectangle").font(.system(size: 8, weight: .semibold)).opacity(0.6)
-            }
-            if tab.isFocused {
-                TabCloseButton(highlighted: closeHoverPreview == tab.ref) { send(.closeWindowRef(tab.ref)) }
+                    .fixedSize().layoutPriority(1)
             }
             if sizing == .equal { Spacer(minLength: 0) }
+            if tab.canClose {
+                TabCloseButton(highlighted: closeHoverPreview == tab.ref || hoverPreview == tab.ref) {
+                    send(.closeWindowRef(tab.ref))
+                }
+                .fixedSize()
+                .layoutPriority(1)
+                .background {
+                    if onMeasure != nil {
+                        GeometryReader { g in
+                            Color.clear.preference(
+                                key: TabGeometryPreference.self,
+                                value: .init(texts: [], closeButtons: [g.frame(in: .named("workspaceBar"))]))
+                        }
+                    }
+                }
+            }
         }
         .padding(.horizontal, 9)
         .modifier(WidthCap(max: sizing == .fit ? Self.maxTabWidth : .infinity))
@@ -210,6 +251,7 @@ struct WorkspacePanelView: View {
         .frame(minWidth: minWidth(tab), maxWidth: sizing == .equal ? .infinity : nil)
         .contentShape(Rectangle())
         .onTapGesture { send(.focusWindowRef(tab.ref)) }
+        .accessibilityElement(children: .contain)
         // #127: right-click is the tab menu; middle-click closes the window, as in a browser.
         .overlay {
             RailClickCatcher(
@@ -218,21 +260,6 @@ struct WorkspacePanelView: View {
                         .popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
                 },
                 onMiddle: { if tab.canClose { send(.closeWindowRef(tab.ref)) } })
-        }
-        // #180: an unfocused tab reveals its close button on hover, drawn over the end of its
-        // title so the tab's width, and the row, never move as the pointer passes.
-        .overlay(alignment: .trailing) {
-            if !tab.isFocused, tab.canClose, (hoveredTab ?? hoverPreview) == tab.ref {
-                TabCloseButton(backed: true, highlighted: closeHoverPreview == tab.ref) { send(.closeWindowRef(tab.ref)) }
-                    .padding(.trailing, 5)
-                    .transition(.opacity)
-            }
-        }
-        .onHover { inside in
-            // A quick fade, not a pop (#180); none at all under Reduce Motion.
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
-                if inside { hoveredTab = tab.ref } else if hoveredTab == tab.ref { hoveredTab = nil }
-            }
         }
         // #116: the whole title, however the tab truncates or hides it. The system tooltip keeps
         // its own delay; the rail's hover card (#6) is a separate surface and waits for nothing.
@@ -247,7 +274,7 @@ struct WorkspacePanelView: View {
             send(appDrop(dropped.ref) ?? .moveWindowRefBefore(dropped.ref, tab.ref))
             return true
         } isTargeted: { over in
-            dropSlot = over ? .before(tab.ref) : nil
+            dropSlot = Self.updatedDropSlot(dropSlot, target: .before(tab.ref), isTargeted: over)
         }
     }
 
@@ -341,7 +368,7 @@ struct TabCloseButton: View {   // #203: also on the sidebar card's previews
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
-                .opacity(hovered ? 0.9 : 0.6)
+                .opacity(hovered ? 1.0 : 0.7)
                 .frame(width: 16, height: 16)
                 .background {
                     ZStack {
@@ -352,6 +379,7 @@ struct TabCloseButton: View {   // #203: also on the sidebar card's previews
                 .contentShape(Circle())
         }
         .panelButton()
+        .accessibilityLabel("Close window")
         .help("Close window")
         .onHover { inside in
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { hovered = inside }
@@ -363,4 +391,18 @@ struct TabCloseButton: View {   // #203: also on the sidebar card's previews
 /// ask: "hold shift and drag a tab") or Option (#98's original). One rule for every drop target.
 enum WholeAppDrop {
     static func held(_ flags: NSEvent.ModifierFlags) -> Bool { !flags.isDisjoint(with: [.shift, .option]) }
+}
+
+private struct TabGeometry: Equatable {
+    var texts: [CGRect] = []
+    var closeButtons: [CGRect] = []
+}
+
+private struct TabGeometryPreference: PreferenceKey {
+    static var defaultValue: TabGeometry { TabGeometry() }
+    static func reduce(value: inout TabGeometry, nextValue: () -> TabGeometry) {
+        let next = nextValue()
+        value.texts.append(contentsOf: next.texts)
+        value.closeButtons.append(contentsOf: next.closeButtons)
+    }
 }

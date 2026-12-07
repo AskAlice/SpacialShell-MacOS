@@ -65,6 +65,8 @@ enum LayoutLint {
         return window.convertToScreen(view.convert(view.bounds, to: nil))
     }
 
+    static func gatherElements(_ any: Any) -> [Element] { gather(any) }
+
     private static func gather(_ any: Any) -> [Element] {
         var out: [Element] = []
         var queue: [Any] = [any]
