@@ -57,10 +57,15 @@ public struct Transition: Sendable, Equatable {
     /// its backdrop, so none sits frozen where it was while the others fly; the real ones are
     /// already in place when it drops. Always empty for a switch, whose every such window moves.
     public let offstage: [WindowRef]
+    /// Windows on screen before and after at the same frame (e.g. a floating window during a tab
+    /// switch, or an unmoving tile in `half`). Empty on full-screen `maximize` / sliding `split`
+    /// switches, letting one cached display backdrop serve every switch on that display.
+    public let stationary: [WindowID: CGRect]
 
-    public init(display: DisplayID, viewport: CGRect, moves: [Move], kind: Kind = .switch, offstage: [WindowRef] = []) {
+    public init(display: DisplayID, viewport: CGRect, moves: [Move], kind: Kind = .switch, offstage: [WindowRef] = [],
+                stationary: [WindowID: CGRect] = [:]) {
         self.display = display; self.viewport = viewport; self.moves = moves
-        self.kind = kind; self.offstage = offstage
+        self.kind = kind; self.offstage = offstage; self.stationary = stationary
     }
 
     public var isRetile: Bool { kind == .retile }
@@ -73,17 +78,20 @@ public struct Transition: Sendable, Equatable {
     /// by `moves`. So a window opening under `maximize`, where nothing stays on screen, is still
     /// the switch it always was: the new one slides in, the old one out.
     public static func plan(display: DisplayID, before: ShownRow, after: ShownRow, viewport: CGRect, gap: CGFloat) -> Transition? {
+        let fixed = Dictionary(uniqueKeysWithValues: before.frames.compactMap { r, f in
+            after.frames[r] == f ? (r.id, f) : nil
+        })
         if before.workspace == after.workspace, Set(before.row) != Set(after.row) || before.focused == after.focused {
             let stay = stayers(before: before, after: after)
             if !stay.isEmpty {
                 let shown = Set(before.frames.keys).union(after.frames.keys)
                 let once = shown.filter { (before.frames[$0] == nil) != (after.frames[$0] == nil) }
                 return Transition(display: display, viewport: viewport, moves: stay, kind: .retile,
-                                  offstage: once.sorted { $0.id < $1.id })
+                                  offstage: once.sorted { $0.id < $1.id }, stationary: fixed)
             }
         }
         let ms = moves(before: before, after: after, viewport: viewport, gap: gap)
-        return ms.isEmpty ? nil : Transition(display: display, viewport: viewport, moves: ms)
+        return ms.isEmpty ? nil : Transition(display: display, viewport: viewport, moves: ms, stationary: fixed)
     }
 
     /// The windows on screen both times whose frame changed, straight from one to the other.
@@ -130,8 +138,16 @@ public struct Transition: Sendable, Equatable {
               let j = before.row.firstIndex(of: new) ?? after.row.firstIndex(of: new) else { return .zero }
         let shownBefore = before.row.filter { before.frames[$0] != nil }
         let shownAfter = after.row.filter { after.frames[$0] != nil }
+        let verticalStrip = LayoutEngine.isPortrait(viewport) && (shownBefore.count > 1 || shownAfter.count > 1)
         if shownAfter.count > 1, Set(shownBefore).isDisjoint(with: shownAfter) {
+            if verticalStrip {
+                return CGVector(dx: 0, dy: j > i ? -(viewport.height + gap) : viewport.height + gap)
+            }
             return CGVector(dx: j > i ? -(viewport.width + gap) : viewport.width + gap, dy: 0)
+        }
+        if verticalStrip {
+            let slot = (after.frames[new]?.height).map { $0 + gap } ?? viewport.height
+            return CGVector(dx: 0, dy: -CGFloat(j - i) * slot)
         }
         let slot = (after.frames[new]?.width).map { $0 + gap } ?? viewport.width
         return CGVector(dx: -CGFloat(j - i) * slot, dy: 0)
@@ -158,8 +174,12 @@ public protocol SwitchAnimator: Sendable {
     /// pictures ahead of time, in the background, so the next `prepare` has nothing to capture.
     /// Only a hint: it must never delay a `prepare`.
     func prefetch(_ predicted: [[Transition]]) async
+    /// Pre-warms additional live windows in the active workspace row so rapid multi-step
+    /// horizontal `Fn+A` / `Fn+D` presses and arbitrary tab clicks hit cached window textures.
+    func warm(_ windows: [(ref: WindowRef, size: CGSize)]) async
 }
 
 extension SwitchAnimator {
     public func prefetch(_ predicted: [[Transition]]) async {}
+    public func warm(_ windows: [(ref: WindowRef, size: CGSize)]) async {}
 }

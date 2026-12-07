@@ -213,4 +213,24 @@ import Foundation
         let ms = Transition.moves(before: before, after: after, viewport: viewport, gap: 8)
         #expect(ms.map(\.ref) == [w1])
     }
+
+    @Test func portraitSplitSlidesVerticallyInsteadOfHorizontally() {
+        let portraitVP = CGRect(x: 0, y: 0, width: 600, height: 1000)
+        let top = CGRect(x: 8, y: 8, width: 584, height: 488)
+        let bottom = CGRect(x: 8, y: 504, width: 584, height: 488)
+        let before = row(wsA, 0, [w1, w2, w3], focused: w2, frames: [w1: top, w2: bottom])
+        let after = row(wsA, 0, [w1, w2, w3], focused: w3, frames: [w2: top, w3: bottom])
+        let ms = Transition.moves(before: before, after: after, viewport: portraitVP, gap: 8)
+        #expect(move(ms, w2) == .init(ref: w2, from: bottom, to: top))
+        #expect(move(ms, w1)?.to == top.offsetBy(dx: 0, dy: -(top.height + 8)))
+        #expect(move(ms, w3)?.from == bottom.offsetBy(dx: 0, dy: top.height + 8))
+    }
+
+    @Test func stationaryWindowsAreRecordedInPlan() {
+        let floatFrame = CGRect(x: 100, y: 100, width: 300, height: 200)
+        let before = row(wsA, 0, [w1, w2], focused: w1, frames: [w1: full, w3: floatFrame])
+        let after = row(wsA, 0, [w1, w2], focused: w2, frames: [w2: full, w3: floatFrame])
+        let t = Transition.plan(display: "d", before: before, after: after, viewport: viewport, gap: 8)
+        #expect(t?.stationary == [w3.id: floatFrame])
+    }
 }

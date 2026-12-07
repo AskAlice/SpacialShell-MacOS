@@ -32,12 +32,12 @@ func getWindowLevels(for ids: [WindowID]) -> [WindowID: MacOsWindowLevel] {
     guard !uncached.isEmpty else { return out }
     for id in uncached { tried[id] = now }
 
+    let onScreen = WindowIdentities.onScreenList()
     var levelByCGID: [CGWindowID: MacOsWindowLevel] = [:]
-    for listed in WindowIdentities.onScreenList() {
+    for listed in onScreen {
         levelByCGID[listed.id] = .new(windowLevel: listed.layer)
     }
-    // ponytail: `captureIDs` lists the window server again; pass this list in if it shows up.
-    for (id, cgID) in WindowIdentities.captureIDs(for: uncached) {
+    for (id, cgID) in WindowIdentities.captureIDs(for: uncached, listed: onScreen) {
         guard let level = levelByCGID[cgID] else { continue }
         // A window's level does not change while the window lives, so this is cached for good.
         cache[id] = level

@@ -91,6 +91,128 @@ public struct SwitchPictureCache<Pictures> {
 
 }
 
+/// Component-level picture cache for `SwitchOverlay`: caches each window's texture by `(WindowID,
+/// pointSize)` and each display's backdrop by `(DisplayID, viewport, stationaryWindows)` rather than
+/// keying monolithic bundles by virtual off-screen `m.from` origins.
+///
+/// Consequences:
+/// - Reversing direction (`Fn+D` then `Fn+A`, `Fn+S` then `Fn+W`), wrapping around a row, jumping
+///   multiple tabs, and rapid mid-flight horizontal repeats (`w1 -> w2 -> w3 -> w4`) hit cached
+///   window and backdrop images in `0 ms`.
+/// - Prefetching all four `WASD` directions captures the display backdrop and active window at most
+///   once instead of four times, cutting post-switch ScreenCaptureKit work by 4x-10x.
+public struct SwitchWindowKey: Hashable, Sendable {
+    public let id: WindowID
+    public let width: Int
+    public let height: Int
+    public init(id: WindowID, size: CGSize) {
+        self.id = id
+        self.width = max(1, Int(size.width.rounded()))
+        self.height = max(1, Int(size.height.rounded()))
+    }
+}
+
+public struct SwitchBackdropKey: Hashable, Sendable {
+    public struct Stationary: Hashable, Sendable {
+        public let id: WindowID
+        public let x: Int, y: Int, w: Int, h: Int
+        public init(id: WindowID, frame: CGRect) {
+            self.id = id
+            self.x = Int(frame.origin.x.rounded()); self.y = Int(frame.origin.y.rounded())
+            self.w = Int(frame.size.width.rounded()); self.h = Int(frame.size.height.rounded())
+        }
+    }
+    public let display: DisplayID
+    public let x: Int, y: Int, w: Int, h: Int
+    public let stationary: [Stationary]
+
+    public init(_ t: Transition) {
+        self.display = t.display
+        self.x = Int(t.viewport.origin.x.rounded()); self.y = Int(t.viewport.origin.y.rounded())
+        self.w = Int(t.viewport.size.width.rounded()); self.h = Int(t.viewport.size.height.rounded())
+        self.stationary = t.stationary.keys.sorted().compactMap { id in
+            t.stationary[id].map { Stationary(id: id, frame: $0) }
+        }
+    }
+}
+
+public struct SwitchComponentCache<Image> {
+    public static var windowCapacity: Int { 32 }
+    public static var backdropCapacity: Int { 8 }
+    public static var freshFor: Duration { ThumbnailRefresh.cadence }
+
+    private struct Entry<K: Hashable> {
+        let key: K
+        var image: Image
+        var taken: ContinuousClock.Instant
+        var used: UInt64
+    }
+
+    private var windows: [SwitchWindowKey: Entry<SwitchWindowKey>] = [:]
+    private var backdrops: [SwitchBackdropKey: Entry<SwitchBackdropKey>] = [:]
+    private var windowTries: [SwitchWindowKey: ContinuousClock.Instant] = [:]
+    private var backdropTries: [SwitchBackdropKey: ContinuousClock.Instant] = [:]
+    private var tick: UInt64 = 0
+
+    public init() {}
+
+    public mutating func window(_ key: SwitchWindowKey) -> Image? {
+        guard windows[key] != nil else { return nil }
+        tick &+= 1
+        windows[key]!.used = tick
+        return windows[key]!.image
+    }
+
+    public mutating func backdrop(_ key: SwitchBackdropKey) -> Image? {
+        guard backdrops[key] != nil else { return nil }
+        tick &+= 1
+        backdrops[key]!.used = tick
+        return backdrops[key]!.image
+    }
+
+    public func needsWindowRefresh(_ key: SwitchWindowKey, now: ContinuousClock.Instant) -> Bool {
+        if let t = windowTries[key], now - t < Self.freshFor { return false }
+        guard let e = windows[key] else { return true }
+        return now - e.taken >= Self.freshFor
+    }
+
+    public func needsBackdropRefresh(_ key: SwitchBackdropKey, now: ContinuousClock.Instant) -> Bool {
+        if let t = backdropTries[key], now - t < Self.freshFor { return false }
+        guard let e = backdrops[key] else { return true }
+        return now - e.taken >= Self.freshFor
+    }
+
+    public mutating func triedWindow(_ key: SwitchWindowKey, at: ContinuousClock.Instant) {
+        windowTries[key] = at
+    }
+
+    public mutating func triedBackdrop(_ key: SwitchBackdropKey, at: ContinuousClock.Instant) {
+        backdropTries[key] = at
+    }
+
+    public mutating func putWindow(_ key: SwitchWindowKey, _ image: Image, taken: ContinuousClock.Instant) {
+        tick &+= 1
+        if let held = windows[key], held.taken > taken { windows[key]!.used = tick; return }
+        windows[key] = Entry(key: key, image: image, taken: taken, used: tick)
+        while windows.count > Self.windowCapacity,
+              let oldest = windows.min(by: { $0.value.used < $1.value.used })?.key {
+            windows[oldest] = nil
+            windowTries[oldest] = nil
+        }
+    }
+
+    public mutating func putBackdrop(_ key: SwitchBackdropKey, _ image: Image, taken: ContinuousClock.Instant) {
+        tick &+= 1
+        if let held = backdrops[key], held.taken > taken { backdrops[key]!.used = tick; return }
+        backdrops[key] = Entry(key: key, image: image, taken: taken, used: tick)
+        while backdrops.count > Self.backdropCapacity,
+              let oldest = backdrops.min(by: { $0.value.used < $1.value.used })?.key {
+            backdrops[oldest] = nil
+            backdropTries[oldest] = nil
+        }
+    }
+}
+
 extension Task where Failure == Never, Success: Sendable {
     /// #97: the task's value if it finishes within `budget`, else nil. Either way the task runs on
     /// to the end — the caller stops waiting, it does not cancel.

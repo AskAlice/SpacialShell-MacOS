@@ -31,6 +31,11 @@ public enum WindowIdentities {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var forward: [AXUIElement: WindowID] = [:]
     private nonisolated(unsafe) static var reverse: [WindowID: AXUIElement] = [:]
+    /// Cached `WindowID -> CGWindowID` bindings. A macOS window's `CGWindowID` is immutable for its
+    /// lifetime, so once resolved (e.g. while uniquely on screen at creation or focus), subsequent
+    /// lookups are O(1) with zero AX IPC and still disambiguate same-app windows when parked on top
+    /// of each other in a screen corner.
+    private nonisolated(unsafe) static var cgIDs: [WindowID: CGWindowID] = [:]
     /// Starts above the plausible `CGWindowID` range so a stale id from before the swap can never
     /// silently resolve onto a real window-server id in a log or a dump.
     private nonisolated(unsafe) static var next: WindowID = 1_000_000
@@ -50,6 +55,7 @@ public enum WindowIdentities {
     /// Drop a dead window, so a long session does not accumulate entries for closed windows.
     public static func forget(_ id: WindowID) {
         lock.withLock {
+            _ = cgIDs.removeValue(forKey: id)
             guard let element = reverse.removeValue(forKey: id) else { return }
             forward.removeValue(forKey: element)
         }
@@ -57,6 +63,11 @@ public enum WindowIdentities {
 
     public static func element(for id: WindowID) -> AXUIElement? {
         lock.withLock { reverse[id] }
+    }
+
+    /// O(1) lookup of a previously resolved `CGWindowID` without any WindowServer or AX IPC.
+    public static func cachedCaptureID(for id: WindowID) -> CGWindowID? {
+        lock.withLock { cgIDs[id] }
     }
 
     /// Best-effort `CGWindowID` for a minted id, for the two consumers that need a real
@@ -70,37 +81,130 @@ public enum WindowIdentities {
         captureIDs(for: [id])[id]
     }
 
-    /// Batched form: one `CGWindowListCopyWindowInfo` pass for many ids.
-    public static func captureIDs(for ids: [WindowID]) -> [WindowID: CGWindowID] {
+    /// Batched form: uses cached `CGWindowID` bindings when validated against `listed`, and resolves
+    /// any remaining ids via one `CGWindowListCopyWindowInfo` (or caller-supplied `listed`) pass.
+    public static func captureIDs(for ids: [WindowID], listed provided: [Listed]? = nil) -> [WindowID: CGWindowID] {
         guard !ids.isEmpty else { return [:] }
-        let listed = onScreenList()
+        // Fast path when `provided` is supplied (e.g. from `SCShareableContent`): if every id is
+        // already cached and still present in `provided`, return in O(1) with zero AX IPC.
+        if let provided {
+            let presentIDs = Set(provided.map(\.id))
+            let cached = lock.withLock { () -> [WindowID: CGWindowID]? in
+                var fast: [WindowID: CGWindowID] = [:]
+                fast.reserveCapacity(ids.count)
+                for id in ids {
+                    guard let cg = cgIDs[id], presentIDs.contains(cg) else { return nil }
+                    fast[id] = cg
+                }
+                return fast
+            }
+            if let cached { return cached }
+        }
+        let listed = provided ?? onScreenList()
         guard !listed.isEmpty else { return [:] }
+        let byCGID = Dictionary(listed.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+
+        // Validate existing cache entries against `listed` and record which `CGWindowID`s are already
+        // owned by live `WindowID`s, so a parked sibling window can resolve by elimination.
         var out: [WindowID: CGWindowID] = [:]
-        for id in ids {
+        var claimedCGIDs = lock.withLock { () -> Set<CGWindowID> in
+            var liveClaimed: Set<CGWindowID> = []
+            for (wid, cg) in cgIDs {
+                if reverse[wid] != nil, byCGID[cg] != nil {
+                    liveClaimed.insert(cg)
+                }
+            }
+            for id in ids {
+                if let cg = cgIDs[id], reverse[id] != nil, byCGID[cg] != nil {
+                    out[id] = cg
+                }
+            }
+            return liveClaimed
+        }
+
+        let unresolved = ids.filter { out[$0] == nil }
+        guard !unresolved.isEmpty else { return out }
+
+        var newlyResolved: [WindowID: CGWindowID] = [:]
+        for id in unresolved {
             guard let element = element(for: id) else { continue }
             var pid: pid_t = 0
             guard AXUIElementGetPid(element, &pid) == .success else { continue }
-            guard let frame = element.frameOrNil() else { continue }
-            let title = element.get(Ax.titleAttr) ?? ""
-            let pool = listed.filter { $0.pid == pid }
+            let rawPool = listed.filter { $0.pid == pid && !claimedCGIDs.contains($0.id) }
+            // Drop degenerate 0x0 / 1x1 helper surfaces when real windows exist.
+            let sizedPool = rawPool.filter { $0.bounds.width > 1 || $0.bounds.height > 1 }
+            let pool = sizedPool.isEmpty ? rawPool : sizedPool
             guard !pool.isEmpty else { continue }
-            if pool.count == 1 { out[id] = pool[0].id; continue }
+            if pool.count == 1 {
+                let cg = pool[0].id
+                out[id] = cg; newlyResolved[id] = cg; claimedCGIDs.insert(cg)
+                continue
+            }
+            guard let frame = element.frameOrNil() else { continue }
             let byFrame = pool.filter { approximatelyEqual($0.bounds, frame) }
-            if byFrame.count == 1 { out[id] = byFrame[0].id; continue }
-            // Title needs the Screen Recording grant to be populated at all, and it broke a tie in
-            // only 0.5% of the spike's sample — so this is a long shot, not a safety net.
-            let byTitle = byFrame.filter { $0.title != nil && $0.title == title }
-            if byTitle.count == 1 { out[id] = byTitle[0].id }
+            if byFrame.count == 1 {
+                let cg = byFrame[0].id
+                out[id] = cg; newlyResolved[id] = cg; claimedCGIDs.insert(cg)
+                continue
+            }
+            // Prefer layer-0 normal windows over helper/status/overlay subwindows (`layer != 0`).
+            let layer0ByFrame = byFrame.filter { $0.layer == 0 }
+            if layer0ByFrame.count == 1 {
+                let cg = layer0ByFrame[0].id
+                out[id] = cg; newlyResolved[id] = cg; claimedCGIDs.insert(cg)
+                continue
+            }
+            let candidates = !byFrame.isEmpty ? (!layer0ByFrame.isEmpty ? layer0ByFrame : byFrame)
+                : pool.filter { $0.layer == 0 }
+            if candidates.count == 1, byFrame.isEmpty, pool.filter({ $0.layer == 0 }).count == 1 {
+                let cg = candidates[0].id
+                out[id] = cg; newlyResolved[id] = cg; claimedCGIDs.insert(cg)
+                continue
+            }
+            guard !byFrame.isEmpty else { continue }
+            let title = element.get(Ax.titleAttr) ?? ""
+            let exactTitle = candidates.filter { $0.title != nil && $0.title == title }
+            if exactTitle.count == 1 {
+                let cg = exactTitle[0].id
+                out[id] = cg; newlyResolved[id] = cg; claimedCGIDs.insert(cg)
+                continue
+            }
+            // Chromium / Brave / Firefox omit or append app suffixes between `kCGWindowName`
+            // ("GitHub") and `AXTitle` ("GitHub - Brave"), which previously broke disambiguation
+            // whenever two browser windows sat parked in the same corner.
+            if !title.isEmpty {
+                let fuzzyTitle = candidates.filter { titlesMatch(axTitle: title, cgTitle: $0.title) }
+                if fuzzyTitle.count == 1 {
+                    let cg = fuzzyTitle[0].id
+                    out[id] = cg; newlyResolved[id] = cg; claimedCGIDs.insert(cg)
+                    continue
+                }
+                let nonEmptyTitled = candidates.filter { !($0.title ?? "").isEmpty }
+                if nonEmptyTitled.count == 1 {
+                    let cg = nonEmptyTitled[0].id
+                    out[id] = cg; newlyResolved[id] = cg; claimedCGIDs.insert(cg)
+                }
+            }
+        }
+        if !newlyResolved.isEmpty {
+            lock.withLock {
+                for (id, cg) in newlyResolved where reverse[id] != nil {
+                    cgIDs[id] = cg
+                }
+            }
         }
         return out
     }
 
-    public struct Listed {
+    public struct Listed: Sendable {
         public let id: CGWindowID
         public let pid: pid_t
         public let bounds: CGRect
         public let title: String?
         public let layer: Int
+        public init(id: CGWindowID, pid: pid_t, bounds: CGRect, title: String?, layer: Int) {
+            self.id = id; self.pid = pid; self.bounds = bounds; self.title = title; self.layer = layer
+        }
     }
 
     public static func onScreenList() -> [Listed] {
@@ -127,12 +231,22 @@ public enum WindowIdentities {
             && abs(a.width - b.width) <= 1 && abs(a.height - b.height) <= 1
     }
 
+    static func titlesMatch(axTitle: String, cgTitle: String?) -> Bool {
+        guard let cgTitle, !cgTitle.isEmpty, !axTitle.isEmpty else { return false }
+        if axTitle == cgTitle { return true }
+        for sep in [" - ", " — ", " – "] {
+            if axTitle.hasPrefix(cgTitle + sep) || cgTitle.hasPrefix(axTitle + sep) { return true }
+        }
+        return false
+    }
+
     #if DEBUG
         /// Tests only: a clean slate, so one test's minted ids cannot leak into another's.
         static func resetForTesting() {
             lock.withLock {
                 forward.removeAll()
                 reverse.removeAll()
+                cgIDs.removeAll()
                 next = 1_000_000
             }
         }

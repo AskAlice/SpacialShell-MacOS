@@ -142,6 +142,7 @@ public struct DockReader {
         guard let children = children() else { items = []; return false }
         var out: [Item] = []
         for item in children {
+            _ = AXUIElementSetMessagingTimeout(item, 0.2)
             var raw: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(item, attributes, AXCopyMultipleAttributeOptions(rawValue: 0), &raw) == .success,
                   let values = raw as? [AnyObject], values.count == 5,
@@ -174,6 +175,7 @@ public struct DockReader {
         for attempt in 0..<2 {
             if list == nil || attempt == 1 { list = Self.findList() }
             guard let list else { return nil }
+            _ = AXUIElementSetMessagingTimeout(list, 0.2)
             var value: CFTypeRef?
             if AXUIElementCopyAttributeValue(list, kAXChildrenAttribute as CFString, &value) == .success,
                let items = value as? [AXUIElement] { return items }
@@ -184,11 +186,12 @@ public struct DockReader {
     private static func findList() -> AXUIElement? {
         guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: dockBundleID).first else { return nil }
         let app = AXUIElementCreateApplication(dock.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.2)
+        _ = AXUIElementSetMessagingTimeout(app, 0.2)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXChildrenAttribute as CFString, &value) == .success,
               let children = value as? [AXUIElement] else { return nil }
         return children.first { child in
+            _ = AXUIElementSetMessagingTimeout(child, 0.2)
             var role: CFTypeRef?
             return AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &role) == .success
                 && role as? String == kAXListRole

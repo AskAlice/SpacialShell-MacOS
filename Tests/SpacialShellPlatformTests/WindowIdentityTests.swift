@@ -72,6 +72,28 @@ import Testing
         #expect(WindowIdentities.captureIDs(for: []).isEmpty)
     }
 
+    @Test func browserSuffixTitlesMatchCleanly() {
+        #expect(WindowIdentities.titlesMatch(axTitle: "Pull requests - Brave", cgTitle: "Pull requests"))
+        #expect(WindowIdentities.titlesMatch(axTitle: "Hacker News — Mozilla Firefox", cgTitle: "Hacker News"))
+        #expect(!WindowIdentities.titlesMatch(axTitle: "Pull requests - Brave", cgTitle: "Issues"))
+        #expect(!WindowIdentities.titlesMatch(axTitle: "", cgTitle: "Pull requests"))
+    }
+
+    @Test func captureIdsCacheAndDisambiguateParkedSiblingByElimination() {
+        WindowIdentities.resetForTesting()
+        defer { WindowIdentities.resetForTesting() }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let appElem = AXUIElementCreateApplication(pid)
+        let id = WindowIdentities.id(for: appElem)
+        let listed = [WindowIdentities.Listed(id: 4242, pid: pid, bounds: CGRect(x: 10, y: 10, width: 800, height: 600),
+                                              title: "Main", layer: 0)]
+        let resolved = WindowIdentities.captureIDs(for: [id], listed: listed)
+        #expect(resolved[id] == 4242)
+        #expect(WindowIdentities.cachedCaptureID(for: id) == 4242)
+        WindowIdentities.forget(id)
+        #expect(WindowIdentities.cachedCaptureID(for: id) == nil)
+    }
+
     // MARK: - An unresolved window level must fail *open*
 
     /// The regression this swap nearly shipped.

@@ -59,7 +59,7 @@ final class PeekBackdrop {
             picture.layer?.contents = url.flatMap { pictures[$0] }
         }
         // Until the fresh picture lands: the card's thumbnail, scaled up. Soft, but the right window.
-        show(WindowThumbnails.shared.image(for: preview.window.id)?.cgImage(forProposedRect: nil, context: nil, hints: nil), in: slot)
+        show(WindowThumbnails.shared.cgImage(for: preview.window.id), in: slot)
         panel.setFrame(screen.frame, display: false)
         panel.orderFrontRegardless()
         let size = CGSize(width: screen.frame.width * screen.backingScaleFactor, height: screen.frame.height * screen.backingScaleFactor)

@@ -50,19 +50,28 @@ enum WindowPreviewCapture {
     static func images(for refs: [SpacialShellProtocol.WindowRef],
                        longSide: CGFloat) async -> [WindowID: CGImage] {
         guard !refs.isEmpty, ScreenRecordingAccess.isGranted else { return [:] }
-        // Since #18 `ref.id` is minted by SpacialShell, not a window-server handle, so it cannot
-        // index `SCWindow.windowID` directly any more. `captureIDs` does the public match, and
-        // returns nothing for a window it cannot pin down — in which case the card falls back to
-        // the name and icon it already has. A missing thumbnail is the whole cost.
-        let captureIDs = WindowIdentities.captureIDs(for: refs.map(\.id))
         // #210: a recent listing serves, unless a window it should hold is not in it (just opened).
         var content = await listing(refresh: false)
-        if let c = content, captureIDs.values.contains(where: { id in !c.windows.contains { $0.windowID == id } }) {
-            content = await listing(refresh: true)
+        guard var activeContent = content else { return [:] }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        func resolve(in c: SCShareableContent) async -> [WindowID: CGWindowID] {
+            let scListed: [WindowIdentities.Listed] = c.windows.compactMap { w in
+                guard w.isOnScreen, let pid = w.owningApplication?.processID, pid != ownPID else { return nil }
+                return WindowIdentities.Listed(id: w.windowID, pid: pid, bounds: w.frame, title: w.title, layer: w.windowLayer)
+            }
+            return await Task.detached(priority: .utility) {
+                WindowIdentities.captureIDs(for: refs.map(\.id), listed: scListed.isEmpty ? nil : scListed)
+            }.value
+        }
+        var captureIDs = await resolve(in: activeContent)
+        if captureIDs.count < refs.count || captureIDs.values.contains(where: { id in !activeContent.windows.contains { $0.windowID == id } }) {
+            if let refreshed = await listing(refresh: true) {
+                activeContent = refreshed
+                content = refreshed
+                captureIDs = await resolve(in: activeContent)
+            }
         }
         guard let content else { return [:] }
-
-        let ownPID = ProcessInfo.processInfo.processIdentifier
         var candidates: [CGWindowID: SCWindow] = [:]
         for window in content.windows where window.owningApplication?.processID != ownPID {
             candidates[window.windowID] = window
@@ -119,10 +128,13 @@ final class WindowThumbnails {
     /// Pixels on the long side: sharp in the card's 148 pt grid tile on Retina and close enough in
     /// the one-window 304 pt frame; 256 looked soft there. The cap in `ThumbnailCache` bounds memory.
     nonisolated static let longSide: CGFloat = 400
-    private var cache = ThumbnailCache<CGImage>()
+    private var cache = ThumbnailCache<(cg: CGImage, ns: NSImage)>()
 
     func image(for id: WindowID) -> NSImage? {
-        cache.image(for: id).map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+        cache.image(for: id)?.ns
+    }
+    func cgImage(for id: WindowID) -> CGImage? {
+        cache.image(for: id)?.cg
     }
     func isStale(_ id: WindowID) -> Bool { cache.isStale(id) }
     func taken(_ id: WindowID) -> ContinuousClock.Instant? { cache.taken(id) }
@@ -152,7 +164,10 @@ final class WindowThumbnails {
         let small = await Task.detached(priority: .utility) {
             images.compactMap { e in Self.downscale(e.value).map { (e.key, $0) } }
         }.value
-        for (id, image) in small { cache.insert(image, for: id, taken: taken) }
+        for (id, image) in small {
+            let ns = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+            cache.insert((cg: image, ns: ns), for: id, taken: taken)
+        }
     }
 
     /// `longSide` pixels on the long side, in the source's own colour space (sRGB if that is not
@@ -213,8 +228,7 @@ public enum WindowPreviewFile {
             let images = await WindowPreviewCapture.images(for: [ref], longSide: WindowThumbnails.longSide)
             await thumbs.add(Array(images), taken: taken)
         }
-        guard let image = thumbs.image(for: ref.id),
-              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+        guard let cg = thumbs.cgImage(for: ref.id),
               let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
         else { throw NoPicture() }
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]

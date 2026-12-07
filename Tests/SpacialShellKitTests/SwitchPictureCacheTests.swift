@@ -107,4 +107,41 @@ import Foundation
         open.yield(); open.finish()
         #expect(await slow.value == 7, "the late value still arrives, for the cache")
     }
+
+    @Test func componentCacheReusesWindowAndBackdropAcrossDirectionsAndTabs() {
+        var c = SwitchComponentCache<String>()
+        let vp = CGRect(x: 48, y: 34, width: 1392, height: 866)
+        let full = CGRect(x: 56, y: 42, width: 1376, height: 850)
+        let step = full.width + 8
+
+        // Fn+D: w1 -> w2 (w1 leaves left, w2 arrives from right).
+        let right = Transition(display: "D1", viewport: vp, moves: [
+            .init(ref: WindowRef(id: 1, pid: 1), from: full, to: full.offsetBy(dx: -step, dy: 0)),
+            .init(ref: WindowRef(id: 2, pid: 1), from: full.offsetBy(dx: step, dy: 0), to: full),
+        ])
+        c.putBackdrop(SwitchBackdropKey(right), "bg-D1", taken: t0)
+        c.putWindow(SwitchWindowKey(id: 1, size: full.size), "img-1", taken: t0)
+        c.putWindow(SwitchWindowKey(id: 2, size: full.size), "img-2", taken: t0)
+
+        // Fn+A back: w2 -> w1 (opposite `from` origins, yet identical window sizes and backdrop).
+        let left = Transition(display: "D1", viewport: vp, moves: [
+            .init(ref: WindowRef(id: 2, pid: 1), from: full, to: full.offsetBy(dx: step, dy: 0)),
+            .init(ref: WindowRef(id: 1, pid: 1), from: full.offsetBy(dx: -step, dy: 0), to: full),
+        ])
+        #expect(c.backdrop(SwitchBackdropKey(left)) == "bg-D1")
+        #expect(c.window(SwitchWindowKey(id: 1, size: full.size)) == "img-1")
+        #expect(c.window(SwitchWindowKey(id: 2, size: full.size)) == "img-2")
+
+        // Fn+S to another workspace on D1 shares the exact same empty-stationary backdrop.
+        let down = Transition(display: "D1", viewport: vp, moves: [
+            .init(ref: WindowRef(id: 2, pid: 1), from: full, to: full.offsetBy(dx: 0, dy: -vp.height)),
+            .init(ref: WindowRef(id: 9, pid: 2), from: full.offsetBy(dx: 0, dy: vp.height), to: full),
+        ])
+        #expect(c.backdrop(SwitchBackdropKey(down)) == "bg-D1")
+
+        // A stationary floating window produces a distinct backdrop key so it never leaks across rows.
+        let withFloat = Transition(display: "D1", viewport: vp, moves: right.moves,
+                                   stationary: [99: CGRect(x: 200, y: 200, width: 400, height: 300)])
+        #expect(c.backdrop(SwitchBackdropKey(withFloat)) == nil)
+    }
 }
