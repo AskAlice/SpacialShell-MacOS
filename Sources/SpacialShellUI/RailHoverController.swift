@@ -36,6 +36,7 @@ final class RailHoverController {
     /// so it takes a fixed id in the same slot.
     static let trayID = UUID()
     private var captureTask: Task<Void, Never>?
+    private var captureGeneration: UInt64 = 0
     private var hideTask: Task<Void, Never>?
     private let send: @Sendable (Command) -> Void
     /// The card as last drawn, so a highlight change redraws it exactly as it is.
@@ -46,6 +47,11 @@ final class RailHoverController {
     private var peeking: SpacialShellProtocol.WindowRef?
     private var peekTask: Task<Void, Never>?
     private let peekDwell: Duration
+    private let hoverDelay: Duration
+    private let hideGrace: Duration
+    private let thumbs: WindowThumbnails
+    private let screenRecordingGranted: () -> Bool
+    private let capture: @Sendable ([SpacialShellProtocol.WindowRef]) async -> [WindowID: CGImage]
     /// #182: the row the shown workspace sat at, so a re-render can tell it has moved.
     private var shownIndex: Int?
 
@@ -66,9 +72,9 @@ final class RailHoverController {
 
     /// Long enough that sweeping the rail to reach the tile you want does not fire a capture per
     /// tile on the way; the same 250 ms the design system gives every other hover label.
-    private static let hoverDelay = Duration.milliseconds(250)
+    static let hoverDelay = Duration.milliseconds(250)
     /// The pointer needs a moment to cross the gap from tile to card without the card vanishing.
-    private static let hideGrace = Duration.milliseconds(180)
+    static let hideGrace = Duration.milliseconds(180)
     /// Between the tile and the card.
     private static let gap: CGFloat = 8
     /// #179: how long the pointer rests on a preview before its window is peeked, and on nothing
@@ -83,12 +89,24 @@ final class RailHoverController {
     init(send: @escaping @Sendable (Command) -> Void, peekDwell: Duration = RailHoverController.peekDwell,
          pointer: @escaping () -> CGPoint = { NSEvent.mouseLocation },
          now: @escaping () -> ContinuousClock.Instant = { .now },
-         present: @escaping (NSWindow) -> Void = { $0.orderFrontRegardless() }) {
+         present: @escaping (NSWindow) -> Void = { $0.orderFrontRegardless() },
+         hoverDelay: Duration = RailHoverController.hoverDelay,
+         hideGrace: Duration = RailHoverController.hideGrace,
+         thumbs: WindowThumbnails = .shared,
+         screenRecordingGranted: @escaping () -> Bool = { ScreenRecordingAccess.isGranted },
+         capture: @escaping @Sendable ([SpacialShellProtocol.WindowRef]) async -> [WindowID: CGImage] = {
+             await WindowPreviewCapture.images(for: $0, longSide: WindowThumbnails.longSide)
+         }) {
         self.send = send
         self.peekDwell = peekDwell
         self.pointer = pointer
         self.now = now
         self.present = present
+        self.hoverDelay = hoverDelay
+        self.hideGrace = hideGrace
+        self.thumbs = thumbs
+        self.screenRecordingGranted = screenRecordingGranted
+        self.capture = capture
         host = CardHost(rootView: RailHoverCard(title: "", subtitle: nil,
                                                      content: .message(""), onGrantAccess: {}))
         window.contentView = host
@@ -102,7 +120,8 @@ final class RailHoverController {
               metaFor: @escaping (Int32) -> AppMeta) {
         hideTask?.cancel(); hideTask = nil
         guard shown != item.id else { return }
-        captureTask?.cancel()
+        captureTask?.cancel(); captureTask = nil
+        captureGeneration &+= 1
         endPeek()   // #179: a peek belongs to the workspace the card was about
         shown = item.id
         shownIndex = item.index
@@ -113,7 +132,7 @@ final class RailHoverController {
             category: AppCategories.rowCategory(item.category, windows: item.windows) { metaFor($0).category },
             isTrailingEmpty: item.isTrailingEmpty)
         let subtitle = self.subtitle(item)
-        let thumbs = WindowThumbnails.shared
+        let thumbs = self.thumbs
         // #128: a placeholder has no window to picture — and its id is its own, so a thumbnail
         // cached under the same number belongs to some real window. It shows its app's icon.
         let items = item.windows.map { ref in
@@ -127,21 +146,35 @@ final class RailHoverController {
         // #203: what a live update needs to draw this card again.
         anchor = (tile, railSide, bounds); shownWindows = item.windows; meta = metaFor
         appear("workspace \(item.index + 1)")
+        startCaptureIfNeeded(for: item.id)
+    }
 
-        guard case .previews = card else { return }
-        let stale = items.prefix(RailHoverCard.maxPreviews).map(\.ref).filter { !$0.isPlaceholder && thumbs.isStale($0.id) }
+    private func startCaptureIfNeeded(for workspaceID: UUID) {
+        guard case .previews = drawn.content else { return }
+        let thumbs = self.thumbs
+        let stale = shownWindows.prefix(RailHoverCard.maxPreviews).filter { !$0.isPlaceholder && thumbs.isStale($0.id) }
         guard !stale.isEmpty else { return }
+        let gen = captureGeneration
+        let delay = hoverDelay
+        let capture = self.capture
         captureTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.hoverDelay)
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
             let taken = ContinuousClock.now
-            let images = await WindowPreviewCapture.images(for: stale, longSide: WindowThumbnails.longSide)
+            let images = await capture(stale)
             // Kept even if the hover has moved on: the next hover over this workspace is instant.
             await thumbs.add(Array(images), taken: taken)
-            guard !Task.isCancelled, let self, self.shown == item.id else { return }
-            var filled = items
-            for i in filled.indices where !filled[i].ref.isPlaceholder { filled[i].image = thumbs.image(for: filled[i].ref.id) }
-            self.render(title: title, subtitle: subtitle, content: .previews(filled))
+            guard !Task.isCancelled, let self, self.shown == workspaceID, self.captureGeneration == gen else { return }
+            self.captureTask = nil
+            // Merge captured pictures into the *current* live items so a window closed while the
+            // capture was in flight is never resurrected on the card.
+            guard case .previews(var live) = self.drawn.content else { return }
+            for i in live.indices where !live[i].ref.isPlaceholder {
+                if let img = thumbs.image(for: live[i].ref.id) {
+                    live[i].image = img
+                }
+            }
+            self.render(title: self.drawn.title, subtitle: self.drawn.subtitle, content: .previews(live))
         }
     }
 
@@ -151,9 +184,11 @@ final class RailHoverController {
                   metaFor: (Int32) -> AppMeta) {
         hideTask?.cancel(); hideTask = nil
         guard shown != Self.trayID else { return }
-        captureTask?.cancel()
+        captureTask?.cancel(); captureTask = nil
+        captureGeneration &+= 1
         endPeek()
         shown = Self.trayID
+        anchor = (tile, railSide, bounds); shownWindows = []; meta = nil
 
         let items = refs.map { ref in
             let meta = metaFor(ref.pid)
@@ -165,12 +200,15 @@ final class RailHoverController {
         place(near: tile, railSide: railSide, bounds: bounds)
         appear("tray")
 
+        let gen = captureGeneration
         let shownRefs = Array(refs.prefix(RailHoverCard.maxRows))
         captureTask = Task { [weak self] in
             let titles = await WindowTitles.titles(for: shownRefs)
-            guard !Task.isCancelled, !titles.isEmpty, let self, self.shown == Self.trayID else { return }
-            let named = items.map { WindowPreviewItem(ref: $0.ref, name: titles[$0.ref.id] ?? $0.name, icon: $0.icon, image: nil) }
-            self.render(title: title, subtitle: subtitle, content: .windows(named))
+            guard !Task.isCancelled, !titles.isEmpty, let self, self.shown == Self.trayID, self.captureGeneration == gen else { return }
+            self.captureTask = nil
+            guard case .windows(let live) = self.drawn.content else { return }
+            let named = live.map { WindowPreviewItem(ref: $0.ref, name: titles[$0.ref.id] ?? $0.name, icon: $0.icon, image: $0.image) }
+            self.render(title: self.drawn.title, subtitle: self.drawn.subtitle, content: .windows(named))
         }
     }
 
@@ -180,9 +218,11 @@ final class RailHoverController {
     func showProblems(_ problems: [Problem], tile: CGRect, railSide: RailSide, bounds: CGRect) {
         hideTask?.cancel(); hideTask = nil
         guard shown != Self.problemsID else { return }
-        captureTask?.cancel()
+        captureTask?.cancel(); captureTask = nil
+        captureGeneration &+= 1
         endPeek()
         shown = Self.problemsID
+        anchor = (tile, railSide, bounds); shownWindows = []; meta = nil
         render(title: problems.count == 1 ? "1 problem" : "\(problems.count) problems",
                subtitle: "Each clears itself once it is fixed", content: .problems(problems))
         place(near: tile, railSide: railSide, bounds: bounds)
@@ -198,10 +238,13 @@ final class RailHoverController {
     }
 
     private func hideAfterGrace(_ reason: String) {
-        captureTask?.cancel(); captureTask = nil
+        // Keep `captureTask` running across the grace window: leaving the tile to cross onto the
+        // card calls `hideAfterGrace`, then cancels `hideTask` on arrival; cancelling the capture
+        // here would leave the card open with blank thumbnails. `hideNow` cancels when hiding.
         hideTask?.cancel()
+        let grace = hideGrace
         hideTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.hideGrace)
+            try? await Task.sleep(for: grace)
             guard !Task.isCancelled, let self, !self.pointerOnCard else { return }
             self.hideNow(reason)
         }
@@ -211,11 +254,15 @@ final class RailHoverController {
     func hideNow(_ reason: String = "dismissed") {
         if let shown { Self.log.debug("hover card hide \(shown, privacy: .public) \(reason, privacy: .public)") }
         captureTask?.cancel(); captureTask = nil
+        captureGeneration &+= 1
         hideTask?.cancel(); hideTask = nil
         endPeek()
         stopWatchingPointer()
         shown = nil
         shownIndex = nil
+        anchor = nil
+        shownWindows = []
+        meta = nil
         window.orderOut(nil)
         // Let go of the card's images; the thumbnails themselves stay in `WindowThumbnails`.
         render(title: "", subtitle: nil, content: .message(""))
@@ -264,7 +311,13 @@ final class RailHoverController {
     private func follow(_ row: WorkspaceRailItem) {
         guard let anchor, let meta else { return }
         shownWindows = row.windows
-        let thumbs = WindowThumbnails.shared
+        if let h = highlighted, !row.windows.contains(h) {
+            endPeek()
+        } else if let p = peeking, !row.windows.contains(p) {
+            peeking = nil
+            if peekTask == nil { send(.peek(nil)) }
+        }
+        let thumbs = self.thumbs
         let items = row.windows.map { ref in
             let m = meta(ref.pid)
             return WindowPreviewItem(ref: ref, name: m.name, icon: m.icon,
@@ -276,6 +329,7 @@ final class RailHoverController {
             isTrailingEmpty: row.isTrailingEmpty)
         render(title: title, subtitle: subtitle(row), content: content(for: row, items: items))
         place(near: anchor.tile, railSide: anchor.side, bounds: anchor.bounds, animated: true)
+        if captureTask == nil { startCaptureIfNeeded(for: row.id) }
     }
 
     // MARK: - #182 pointer safety net
@@ -312,22 +366,34 @@ final class RailHoverController {
             return
         }
         let t = now()
+        let grace = hideGrace
         guard let since = outsideSince else {
             outsideSince = t
             pointerCheck = Task { [weak self] in
-                try? await Task.sleep(for: Self.hideGrace)
+                try? await Task.sleep(for: grace)
                 guard !Task.isCancelled else { return }
                 self?.checkPointer()
             }
             return
         }
-        if t - since >= Self.hideGrace { hideNow("pointer off rail and card") }
+        if t - since >= grace { hideNow("pointer off rail and card") }
     }
 
-    /// #224: on the card, or in the gap the pointer crosses from the tile to reach it. Asked of
-    /// the pointer itself: SwiftUI's hover on the card missed the pointer arriving, so a tile's
-    /// exit hid the card from under a pointer already on it and the click on a preview was lost.
-    private var pointerOnCard: Bool { window.frame.insetBy(dx: -Self.gap, dy: 0).contains(pointer()) }
+    /// #224, #241: on the card, or in the 8 pt bridge strip the pointer crosses directly from the
+    /// hovered tile to reach the card — never on the far side of the card, and never on empty rail
+    /// space above or below the tile (where a 32 pt tile's 8 pt rail padding sits beside the card).
+    private var pointerOnCard: Bool {
+        let p = pointer()
+        let card = window.frame
+        if card.contains(p) { return true }
+        guard let anchor else { return false }
+        let inBridgeX = anchor.side == .left
+            ? (p.x >= card.minX - Self.gap && p.x <= card.minX)
+            : (p.x >= card.maxX && p.x <= card.maxX + Self.gap)
+        guard inBridgeX else { return false }
+        return p.y >= card.minY && p.y <= card.maxY
+            && p.y >= anchor.tile.minY && p.y <= anchor.tile.maxY
+    }
 
     /// #179: the pointer entered or left a preview. Entering rings it at once and peeks its window
     /// after `peekDwell`; leaving takes the ring off and ends the peek after the same dwell, unless
@@ -377,6 +443,15 @@ final class RailHoverController {
     /// Waits out the pending peek dwell, for tests.
     func peekSettled() async { await peekTask?.value }
 
+    /// Waits out the pending thumbnail capture, for tests.
+    func captureSettled() async { await captureTask?.value }
+
+    /// Waits out the pending hide grace, for tests.
+    func hideSettled() async { await hideTask?.value }
+
+    /// The card's last rendered payload, for tests.
+    var drawnSnapshot: (title: String, subtitle: String?, content: RailHoverCard.Content) { drawn }
+
     /// The preview ringed and the window peeked, for tests.
     var peekState: (highlighted: SpacialShellProtocol.WindowRef?, peeking: SpacialShellProtocol.WindowRef?) { (highlighted, peeking) }
 
@@ -396,7 +471,7 @@ final class RailHoverController {
             onGrantAccess: { ScreenRecordingAccess.request() },
             onHoverCard: { [weak self] inside in
                 guard let self else { return }
-                if inside { self.hideTask?.cancel() } else { self.hideAfterGrace("left the card") }
+                if inside { self.hideTask?.cancel(); self.hideTask = nil } else { self.hideAfterGrace("left the card") }
             },
             onSelect: { [weak self] in self?.select($0) },
             highlighted: highlighted,
@@ -421,7 +496,7 @@ final class RailHoverController {
         if items.isEmpty {
             return .message("Nothing here yet. Drop a tab on this tile, or open something from the launcher.")
         }
-        guard ScreenRecordingAccess.isGranted else { return .needsScreenRecording }
+        guard screenRecordingGranted() else { return .needsScreenRecording }
         return .previews(items)
     }
 

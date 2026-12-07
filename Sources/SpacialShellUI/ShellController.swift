@@ -17,16 +17,24 @@ import SpacialShellProtocol
 public final class ShellController: NSObject {
     private struct Panels {
         let rail: PanelWindow
-        let railHost: NSHostingView<ScreenPanelView>
+        let railHost: FirstMouseHostingView<ScreenPanelView>
         let bar: PanelWindow
-        let barHost: NSHostingView<WorkspacePanelView>
+        let barHost: FirstMouseHostingView<WorkspacePanelView>
+    }
+
+    private struct RenderedDisplay: Equatable {
+        let state: ScreenShellState
+        let problems: [Problem]
+        let config: Config
     }
 
     private var panels: [DisplayID: Panels] = [:]
+    private var lastRendered: [DisplayID: RenderedDisplay] = [:]
     private var world: World?
     /// #110: window titles from the store's snapshot feed, published alongside `world`.
     private var titles: [SpacialShellProtocol.WindowRef: String] = [:]
     private var config: Config
+    private var layouts: LayoutCatalogue
     private var problems: [Problem] = []
     /// #126: pids asking for attention (`AttentionTracker.wanting`).
     private var attention: Set<Int32> = []
@@ -61,6 +69,7 @@ public final class ShellController: NSObject {
 
     public init(config: Config, appMeta: AppMetaCache, send: @escaping @Sendable (Command) -> Void) {
         self.config = config
+        self.layouts = LayoutCatalogue(config: config)
         self.appMeta = appMeta
         self.send = send
         hover = RailHoverController(send: send)
@@ -72,7 +81,7 @@ public final class ShellController: NSObject {
         hover.railFrame = { [weak self] in
             guard let self, let display = self.hoverDisplay, let rail = self.panels[display]?.rail,
                   rail.isVisible else { return nil }
-            return rail.frame
+            return self.config.railAutohide ? (self.railEdges[display]?.home ?? rail.frame) : rail.frame
         }
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged),
@@ -115,6 +124,7 @@ public final class ShellController: NSObject {
     public func update(config: Config) {
         let wasAutohide = self.config.railAutohide
         self.config = config
+        self.layouts = LayoutCatalogue(config: config)
         if wasAutohide != config.railAutohide {
             autohide = [:]
             watchPointer(config.railAutohide)
@@ -136,13 +146,13 @@ public final class ShellController: NSObject {
         let railWidth = CGFloat(config.panelWidth), barHeight = CGFloat(config.panelHeight)
         let autohides = config.railAutohide
         var seen: Set<DisplayID> = []
-        let layouts = LayoutCatalogue(config: config)
 
         for nsScreen in NSScreen.screens {
             let id = DisplayTopology.uuid(for: nsScreen)
             guard let state = ShellUI.state(for: id, in: world, layouts: layouts, titles: titles, attention: attention) else { continue }
             seen.insert(id)
             rails[id] = state.rail
+            let isNewPanel = panels[id] == nil
             let p = panels[id] ?? makePanels(for: state)
             panels[id] = p
 
@@ -151,41 +161,47 @@ public final class ShellController: NSObject {
             // #96: an auto-hiding rail overlays the windows rather than taking width, so the bar
             // spans the whole edge and the rail, when it shows, comes in over the bar's end too.
             let vf = nsScreen.visibleFrame
-            let railX = config.railSide == .left ? vf.minX : vf.maxX - railWidth
             let barInset = autohides ? 0 : railWidth
             let barX = config.railSide == .left ? vf.minX + barInset : vf.minX
-            let home = NSRect(x: railX, y: vf.minY, width: railWidth, height: vf.height)
-            if !autohides { p.rail.setFrame(home, display: true) }   // else `slide` owns the frame
-            p.bar.setFrame(NSRect(x: barX, y: vf.maxY - barHeight,
-                                  width: vf.width - barInset, height: barHeight), display: true)
+            let home = Self.railHomeFrame(on: vf, railWidth: railWidth, railSide: config.railSide)
+            let barFrame = NSRect(x: barX, y: vf.maxY - barHeight, width: vf.width - barInset, height: barHeight)
+            if !autohides, p.rail.frame != home { p.rail.setFrame(home, display: true) }   // else `slide` owns the frame
+            if p.bar.frame != barFrame { p.bar.setFrame(barFrame, display: true) }
 
-            p.railHost.rootView = ScreenPanelView(state: state, launcherURL: config.launcherURL,
-                                                  metaFor: appMeta.meta(for:),
-                                                  send: forward,
-                                                  onHoverTile: { [weak self] item, inside, tile in
-                                                      self?.hoverChanged(item, inside: inside, tile: tile,
-                                                                         display: id, screen: nsScreen)
-                                                  },
-                                                  onHoverTray: { [weak self] inside, tile in
-                                                      self?.trayHoverChanged(state, inside: inside, tile: tile,
+            let chrome = PanelChrome(config: config)
+            let nextRender = RenderedDisplay(state: state, problems: problems, config: config)
+            if isNewPanel || lastRendered[id] != nextRender {
+                lastRendered[id] = nextRender
+                p.railHost.rootView = ScreenPanelView(state: state, launcherURL: config.launcherURL,
+                                                      metaFor: appMeta.meta(for:),
+                                                      chrome: chrome,
+                                                      railSide: config.railSide,
+                                                      send: forward,
+                                                      onHoverTile: { [weak self] item, inside, tile in
+                                                          self?.hoverChanged(item, inside: inside, tile: tile,
                                                                              display: id, screen: nsScreen)
-                                                  },
-                                                  problems: problems,
-                                                  onHoverProblems: { [weak self] inside, tile in
-                                                      self?.problemsHoverChanged(inside: inside, tile: tile,
+                                                      },
+                                                      onHoverTray: { [weak self] inside, tile in
+                                                          self?.trayHoverChanged(state, inside: inside, tile: tile,
                                                                                  display: id, screen: nsScreen)
-                                                  },
-                                                  categories: config.categoryOrder,
-                                                  windowInfo: { [weak self] in self?.windowInfo($0) ?? RailMenu.WindowInfo(
-                                                      ref: $0, title: "", isFloating: false, isPinned: false, isPlaceholder: $0.isPlaceholder) },
-                                                  iconStyle: config.railIconStyle,
-                                                  categoryColors: config.categoryColors)
-            p.barHost.rootView = WorkspacePanelView(state: state, metaFor: appMeta.meta(for:), sizing: config.tabSizing,
-                                                   style: config.tabStyle, chrome: PanelChrome(config: config), send: forward,
-                                                   openLayouts: { [weak self] in
-                                                       guard let self, let bar = self.panels[id]?.bar else { return }
-                                                       self.layoutPopover.toggle(state, bar: bar)
-                                                   })
+                                                      },
+                                                      problems: problems,
+                                                      onHoverProblems: { [weak self] inside, tile in
+                                                          self?.problemsHoverChanged(inside: inside, tile: tile,
+                                                                                     display: id, screen: nsScreen)
+                                                      },
+                                                      categories: config.categoryOrder,
+                                                      windowInfo: { [weak self] in self?.windowInfo($0) ?? RailMenu.WindowInfo(
+                                                          ref: $0, title: "", isFloating: false, isPinned: false, isPlaceholder: $0.isPlaceholder) },
+                                                      iconStyle: config.railIconStyle,
+                                                      categoryColors: config.categoryColors)
+                p.barHost.rootView = WorkspacePanelView(state: state, metaFor: appMeta.meta(for:), sizing: config.tabSizing,
+                                                       style: config.tabStyle, chrome: chrome, send: forward,
+                                                       openLayouts: { [weak self] in
+                                                           guard let self, let bar = self.panels[id]?.bar else { return }
+                                                           self.layoutPopover.toggle(state, bar: bar)
+                                                       })
+            }
             layoutPopover.update(state)
             if hoverDisplay == id { hover.railChanged(state) }   // #182: its tile may be gone or moved
 
@@ -202,7 +218,10 @@ public final class ShellController: NSObject {
                 railEdges[id] = nil; autohide[id] = nil
                 p.rail.orderOut(nil)
                 p.bar.orderOut(nil)
-                hover.hideNow("rail hidden")   // Zen or fullscreen hides the rail; a card about it must not outlive it
+                if hoverDisplay == id {
+                    hover.hideNow("rail hidden")   // Zen or fullscreen hides this display's rail; another display's card stays
+                    hoverDisplay = nil
+                }
                 if layoutPopover.display == id { layoutPopover.hide() }
             }
         }
@@ -211,9 +230,14 @@ public final class ShellController: NSObject {
             p.rail.orderOut(nil); p.bar.orderOut(nil)
             p.rail.close(); p.bar.close()
             panels[id] = nil
+            lastRendered[id] = nil
+            rails[id] = nil
             railEdges[id] = nil; autohide[id] = nil
             if layoutPopover.display == id { layoutPopover.hide() }
-            hover.hideNow("display gone")
+            if hoverDisplay == id {
+                hover.hideNow("display gone")
+                hoverDisplay = nil
+            }
         }
         emptySheet.update(world: world, config: config)
     }
@@ -224,7 +248,7 @@ public final class ShellController: NSObject {
     private func hoverChanged(_ item: WorkspaceRailItem, inside: Bool, tile: CGRect,
                               display: DisplayID, screen: NSScreen) {
         guard inside else { hover.hide(item.id); return }
-        guard let inScreen = toScreen(tile, display: display) else { return }
+        guard let inScreen = toScreen(tile, display: display, screen: screen) else { return }
         hoverDisplay = display
         hover.show(item: item, tile: inScreen, railSide: config.railSide,
                    bounds: screen.visibleFrame, metaFor: appMeta.meta(for:))
@@ -234,7 +258,7 @@ public final class ShellController: NSObject {
     private func trayHoverChanged(_ state: ScreenShellState, inside: Bool, tile: CGRect,
                                   display: DisplayID, screen: NSScreen) {
         guard inside else { hover.hide(RailHoverController.trayID); return }
-        guard let inScreen = toScreen(tile, display: display) else { return }
+        guard let inScreen = toScreen(tile, display: display, screen: screen) else { return }
         hoverDisplay = display
         hover.showTray(state.tray, tile: inScreen, railSide: config.railSide,
                        bounds: screen.visibleFrame, metaFor: appMeta.meta(for:))
@@ -243,22 +267,43 @@ public final class ShellController: NSObject {
     /// #109: the cog's problem list shares the hover card too.
     private func problemsHoverChanged(inside: Bool, tile: CGRect, display: DisplayID, screen: NSScreen) {
         guard inside, !problems.isEmpty else { hover.hide(RailHoverController.problemsID); return }
-        guard let inScreen = toScreen(tile, display: display) else { return }
+        guard let inScreen = toScreen(tile, display: display, screen: screen) else { return }
         hoverDisplay = display
         hover.showProblems(problems, tile: inScreen, railSide: config.railSide, bounds: screen.visibleFrame)
     }
 
-    private func toScreen(_ tile: CGRect, display: DisplayID) -> CGRect? {
-        guard let frame = panels[display]?.rail.frame else { return nil }
-        return CGRect(x: frame.minX + tile.minX, y: frame.maxY - tile.maxY, width: tile.width, height: tile.height)
+    static func railHomeFrame(on visibleFrame: NSRect, railWidth: CGFloat, railSide: RailSide) -> NSRect {
+        let railX = railSide == .left ? visibleFrame.minX : visibleFrame.maxX - railWidth
+        return NSRect(x: railX, y: visibleFrame.minY, width: railWidth, height: visibleFrame.height)
+    }
+
+    static func tileFrameInScreen(_ tile: CGRect, railFrame: NSRect) -> CGRect {
+        CGRect(x: railFrame.minX + tile.minX, y: railFrame.maxY - tile.maxY, width: tile.width, height: tile.height)
+    }
+
+    func railAnchorFrame(for display: DisplayID, visibleFrame: NSRect) -> NSRect? {
+        guard panels[display] != nil else { return nil }
+        if config.railAutohide {
+            return railEdges[display]?.home
+                ?? Self.railHomeFrame(on: visibleFrame, railWidth: CGFloat(config.panelWidth), railSide: config.railSide)
+        }
+        return panels[display]?.rail.frame
+    }
+
+    private func toScreen(_ tile: CGRect, display: DisplayID, screen: NSScreen) -> CGRect? {
+        guard let frame = railAnchorFrame(for: display, visibleFrame: screen.visibleFrame) else { return nil }
+        return Self.tileFrameInScreen(tile, railFrame: frame)
     }
 
     /// `render` sets both roots right after; they start from the display's real state, not an
     /// empty stand-in, so the panels never hold a catalogue other than the user's (#177).
     private func makePanels(for state: ScreenShellState) -> Panels {
-        let railHost = NSHostingView(rootView: ScreenPanelView(state: state, launcherURL: config.launcherURL,
-                                                               metaFor: appMeta.meta(for:), send: forward))
-        let barHost = NSHostingView(rootView: WorkspacePanelView(state: state, metaFor: appMeta.meta(for:), sizing: config.tabSizing, send: forward))
+        let chrome = PanelChrome(config: config)
+        let railHost = FirstMouseHostingView(rootView: ScreenPanelView(state: state, launcherURL: config.launcherURL,
+                                                                       metaFor: appMeta.meta(for:), chrome: chrome,
+                                                                       railSide: config.railSide, send: forward))
+        let barHost = FirstMouseHostingView(rootView: WorkspacePanelView(state: state, metaFor: appMeta.meta(for:),
+                                                                         sizing: config.tabSizing, chrome: chrome, send: forward))
         let rail = PanelWindow(); rail.contentView = railHost
         let bar = PanelWindow(); bar.contentView = barHost
         return Panels(rail: rail, railHost: railHost, bar: bar, barHost: barHost)
@@ -310,7 +355,10 @@ public final class ShellController: NSObject {
     /// off-edge frame never shows on a neighbouring display. Non-activating throughout.
     private func slide(_ id: DisplayID, home: NSRect, shown: Bool) {
         guard let rail = panels[id]?.rail else { return }
-        if !shown && hoverDisplay == id { hover.hideNow("rail slid out") }   // #182
+        if !shown && hoverDisplay == id {
+            hover.hideNow("rail slid out")   // #182
+            hoverDisplay = nil
+        }
         let off = home.offsetBy(dx: config.railSide == .left ? -home.width : home.width, dy: 0)
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             rail.setFrame(home, display: true)
@@ -350,13 +398,25 @@ public final class ShellController: NSObject {
         send(command)
     }
 
+    static func windowInfo(_ ref: SpacialShellProtocol.WindowRef, in world: World?,
+                           titles: [SpacialShellProtocol.WindowRef: String],
+                           metaFor: (Int32) -> AppMeta) -> RailMenu.WindowInfo {
+        func nonEmpty(_ s: String?) -> String? {
+            guard let s, !s.isEmpty else { return nil }
+            return s
+        }
+        let row = world?.screens.values.flatMap(\.workspaces).first { $0.windows.contains(ref) }
+        let placeholder = world?.placeholders[ref]
+        let title = nonEmpty(placeholder?.title) ?? nonEmpty(titles[ref]) ?? metaFor(ref.pid).name
+        return RailMenu.WindowInfo(ref: ref, title: title, isFloating: row?.floating.contains(ref) ?? false,
+                                   isPinned: world?.pinnedTabs.contains(ref) ?? false,
+                                   isPlaceholder: placeholder != nil || ref.isPlaceholder)
+    }
+
     /// #201: what a window menu needs, from the world and the titles: its title (else its app's
     /// name), and whether it floats, is pinned, or is a placeholder.
     func windowInfo(_ ref: SpacialShellProtocol.WindowRef) -> RailMenu.WindowInfo {
-        let row = world?.screens.values.flatMap(\.workspaces).first { $0.windows.contains(ref) }
-        let title = titles[ref].flatMap { $0.isEmpty ? nil : $0 } ?? appMeta.meta(for: ref.pid).name
-        return RailMenu.WindowInfo(ref: ref, title: title, isFloating: row?.floating.contains(ref) ?? false,
-                                   isPinned: world?.pinnedTabs.contains(ref) ?? false, isPlaceholder: ref.isPlaceholder)
+        Self.windowInfo(ref, in: world, titles: titles, metaFor: appMeta.meta(for:))
     }
 
     /// #201: a window's menu, with the rail of the display the window is on.
@@ -365,4 +425,10 @@ public final class ShellController: NSObject {
             ?? hoverDisplay, let rail = rails[display] else { return nil }
         return RailMenu.window(windowInfo(ref), rail: rail, metaFor: appMeta.meta(for:), send: { [send] in send($0) })
     }
+}
+
+/// #222: panels are never key, so every click on a rail tile, tab, or close button when another app
+/// holds focus is a first-mouse event; accepting first mouse ensures single-click responsiveness.
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

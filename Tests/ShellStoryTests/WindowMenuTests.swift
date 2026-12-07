@@ -37,10 +37,12 @@ import SpacialShellProtocol
         #expect(titles(m).contains("Tile") && titles(m).contains("Unpin"))
     }
 
-    /// #128: a placeholder has no window: Open and Close only.
-    @Test func aPlaceholderOpensOrCloses() {
+    /// #128, #129, #243: a placeholder has Open, Pin/Unpin, and Close.
+    @Test func aPlaceholderOpensPinsOrCloses() {
         let m = RailMenu.window(info(placeholder: true), rail: rail(), metaFor: { _ in AppMeta(name: "Brave", icon: nil, bundleID: nil, category: nil) }, send: { _ in })
-        #expect(titles(m) == ["Open", "Close"])
+        #expect(titles(m) == ["Open", "Pin", "Close"])
+        let mp = RailMenu.window(info(pinned: true, placeholder: true), rail: rail(), metaFor: { _ in AppMeta(name: "Brave", icon: nil, bundleID: nil, category: nil) }, send: { _ in })
+        #expect(titles(mp) == ["Open", "Unpin", "Close"])
     }
 
     /// A tile's menu leads with its windows, each a submenu holding that window's menu.

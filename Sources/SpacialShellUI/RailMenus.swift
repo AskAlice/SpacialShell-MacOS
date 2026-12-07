@@ -113,7 +113,7 @@ enum RailMenu {
     /// (#179), a tile's per-window submenu. "Move to Workspace" lists this display's other rows as
     /// the hover card names them, then "+" as "New workspace": a drop in menu form, not followed
     /// (#95). Hide and Quit act on the app itself (the store sees the result like any other).
-    /// A placeholder (#128) has no window: Open and Close only.
+    /// A placeholder (#128, #129) has no window: Open, Pin/Unpin, and Close only.
     static func window(_ w: WindowInfo, rail: [WorkspaceRailItem], metaFor: (Int32) -> AppMeta,
                        send: @escaping (Command) -> Void) -> NSMenu {
         let menu = NSMenu()
@@ -121,6 +121,9 @@ enum RailMenu {
         let ref = w.ref
         if w.isPlaceholder {
             menu.addItem(ActionMenuItem("Open") { send(.focusWindowRef(ref)) })
+            let pin = ActionMenuItem(w.isPinned ? "Unpin" : "Pin") { send(.togglePinRef(ref)) }
+            pin.image = NSImage(systemSymbolName: w.isPinned ? "pin.slash" : "pin.circle", accessibilityDescription: nil)
+            menu.addItem(pin)
             let close = ActionMenuItem("Close") { send(.closeWindowRef(ref)) }
             close.isEnabled = w.canClose
             menu.addItem(close)

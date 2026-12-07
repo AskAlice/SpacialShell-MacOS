@@ -16,6 +16,7 @@ struct ScreenPanelView: View {
     let launcherURL: String
     let metaFor: (Int32) -> AppMeta
     var chrome: PanelChrome = PanelChrome(color: "system", opacity: 1)
+    var railSide: RailSide = .left
     let send: (Command) -> Void
     /// Pointer entered or left a tile. The rect is the tile's frame in the hosting view's
     /// coordinate space; the controller owns the conversion to screen coordinates and the card
@@ -61,9 +62,15 @@ struct ScreenPanelView: View {
 
     /// A 2x2 grid inside a 32 pt tile; past four, the count carries the load.
     private static let maxIcons = 4
+    static let itemSpacing: CGFloat = 4
+    static let topDropHeight: CGFloat = 4
+
+    static func separatorAlignment(for railSide: RailSide) -> Alignment {
+        railSide == .left ? .trailing : .leading
+    }
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: Self.itemSpacing) {
             // M2 design: the search glyph opens the configured launcher (Raycast by default) —
             // the honest macOS "overview". No handler for the URL → the built-in overview.
             Button {
@@ -196,7 +203,7 @@ struct ScreenPanelView: View {
         // #121: scrolling the rail walks the stack, one workspace per notch or gesture.
         .onScrollStep { if let command = state.railScroll($0) { send(command) } }
         .background(chrome)
-        .overlay(alignment: .trailing) { Rectangle().fill(.separator).frame(width: 1).opacity(0.6) }
+        .overlay(alignment: Self.separatorAlignment(for: railSide)) { Rectangle().fill(.separator).frame(width: 1).opacity(0.6) }
     }
 
     @ViewBuilder
@@ -331,11 +338,15 @@ extension ScreenPanelView {
     /// needs no drag session or pasteboard, and in the running shell a `.draggable` press on the
     /// tile's button never became a drag session: the button kept the press, and the tile only
     /// dimmed under it. Only within this display: `railReorder` knows only `state.rail`.
+    static func reorderTarget(at y: CGFloat, in rail: [WorkspaceRailItem], frames: [UUID: CGRect]) -> UUID? {
+        (rail.first { (frames[$0.id]?.midY ?? .infinity) > y } ?? rail.last)?.id
+    }
+
     func reorderDrag(_ item: WorkspaceRailItem) -> some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: .global)
             .onChanged { drag in
                 reordering = item.id
-                dropTarget = state.rail.first { (tileFrames[$0.id]?.midY ?? .infinity) > drag.location.y }?.id
+                dropTarget = Self.reorderTarget(at: drag.location.y, in: state.rail, frames: tileFrames)
             }
             .onEnded { _ in
                 if let target = dropTarget, let command = state.railReorder(item.id, before: target) { send(command) }
@@ -348,10 +359,11 @@ extension ScreenPanelView {
     /// the top, shown by the same insertion caret a tile reorder uses; Shift or Option takes the
     /// whole app, as on a tile (#98, #206). Every other place between tiles is a tile's own drop.
     func newTopDrop(before item: WorkspaceRailItem) -> some View {
-        // 8 pt: the 4 pt gap and the search button's bottom padding, never its glyph — this strip
-        // is hit-testable, so it would take the button's clicks wherever it covers it.
+        // 4 pt: fits strictly in the VStack gap below the search button, never overlapping its
+        // 30 pt hit rect above or the first tile below — this strip is hit-testable, so extending
+        // into the search button would steal its clicks.
         Color.primary.opacity(0.001)
-            .frame(height: 8)
+            .frame(height: Self.topDropHeight)
             .overlay(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 1).fill(Color.accentColor).frame(height: 2)
                     .padding(.bottom, 1)
@@ -363,7 +375,7 @@ extension ScreenPanelView {
                                                   wholeApp: WholeAppDrop.held(NSEvent.modifierFlags)))
                 return true
             } isTargeted: { newTopTargeted = $0 }
-            .offset(y: -8)
+            .offset(y: -Self.topDropHeight)
     }
 
     /// #112, #201: a tile's menu, its windows first.
