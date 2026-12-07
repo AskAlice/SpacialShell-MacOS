@@ -85,4 +85,46 @@ import SpacialShellKit
         let hasMain = snapshot.displays.contains(where: \.isMain)
         #expect(!snapshot.displays.isEmpty && hasMain)
     }
+
+    /// #229: fixed-size / custom-chrome windows (FL Studio) report AXSize as read-only and fail
+    /// size writes with kAXErrorFailure even when AXPosition succeeds. Skipping size writes when
+    /// read-only avoids counting spurious failures that would retire the window after 3 passes.
+    @Test func writeFrameSkipsReadOnlySizeAndKeepsOrderWhenWritable() {
+        func error(_ r: Result<Void, BackendError>) -> BackendError? {
+            if case .failure(let e) = r { e } else { nil }
+        }
+        var calls: [String] = []
+        let readOnly = writeFrameSteps(
+            topLeft: CGPoint(x: 0, y: 40),
+            size: CGSize(width: 1800, height: 1129),
+            sizeSettable: { false },
+            isCancelled: { false },
+            setSize: { _ in calls.append("size"); return .failure },
+            setPosition: { _ in calls.append("pos"); return .success },
+        )
+        #expect(error(readOnly) == nil)
+        #expect(calls == ["pos"])
+
+        calls = []
+        let resizable = writeFrameSteps(
+            topLeft: CGPoint(x: 36, y: 69),
+            size: CGSize(width: 800, height: 600),
+            sizeSettable: { true },
+            isCancelled: { false },
+            setSize: { _ in calls.append("size"); return .success },
+            setPosition: { _ in calls.append("pos"); return .success },
+        )
+        #expect(error(resizable) == nil)
+        #expect(calls == ["size", "pos", "size"])
+
+        let posFailed = writeFrameSteps(
+            topLeft: CGPoint(x: 0, y: 40),
+            size: CGSize(width: 1800, height: 1129),
+            sizeSettable: { false },
+            isCancelled: { false },
+            setSize: { _ in .success },
+            setPosition: { _ in .cannotComplete },
+        )
+        #expect(error(posFailed) == .timeout)
+    }
 }

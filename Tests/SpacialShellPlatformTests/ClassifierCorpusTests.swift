@@ -93,4 +93,28 @@ import SpacialShellKit
         #expect(WindowClassifier.kind(axWindow: window, axApp: app, bundleID: "com.apple.audio.AudioMIDISetup",
                                       activationPolicy: .regular, windowLevel: nil) == .float)
     }
+
+    /// #229: FL Studio's custom macOS windowing exposes its main window, settings windows, and
+    /// detached plugin windows with AXSubrole = AXUnknown and no standard titlebar buttons.
+    @Test(arguments: [
+        ("FL Studio 2026", MacOsWindowLevel.normalWindow, true),
+        ("FL Studio 2026", MacOsWindowLevel.normalWindow, false),
+        ("Settings - MIDI input / output devices", MacOsWindowLevel.normalWindow, false),
+        ("", MacOsWindowLevel.alwaysOnTopWindow, false),
+        ("", MacOsWindowLevel.alwaysOnTopWindow, true),
+    ])
+    func flStudioCustomWindowsClassifyAsFloating(title: String, level: MacOsWindowLevel, focused: Bool) {
+        let window = Json.newOrDieRecursive([
+            "AXRole": "AXWindow", "AXSubrole": "AXUnknown",
+            "AXTitle": title, "AXFocused": false, "AXMain": false,
+            "Aero.axWindowId": 1,
+        ]).asDictOrDie
+        let app = Json.newOrDieRecursive(
+            focused
+                ? ["Aero.axWindowId": 0, "AXFocusedWindow": "AXUIElement(AxWindowId=1, title=\"\(title)\")"]
+                : ["Aero.axWindowId": 0]
+        ).asDictOrDie
+        #expect(WindowClassifier.kind(axWindow: window, axApp: app, bundleID: "com.image-line.flstudio",
+                                      activationPolicy: .regular, windowLevel: level) == .float)
+    }
 }

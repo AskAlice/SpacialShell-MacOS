@@ -32,6 +32,10 @@ public final class AXWindowBackend: WindowBackend {
     /// instead of one cancel-and-restart per notification.
     private nonisolated let refreshSignals: AsyncStream<Void>
     private nonisolated let refreshSignal: AsyncStream<Void>.Continuation
+    /// Latest-only pointer channel (~60 Hz max) so high-rate 500–1000 Hz mouse motion never floods
+    /// the discrete `events` buffer (#234) and never wakes `WorldStore` hundreds of times a second.
+    private nonisolated let pointerMoves: AsyncStream<CGPoint>
+    private nonisolated let pointerMoveSignal: AsyncStream<CGPoint>.Continuation
 
     private nonisolated let registry: AXAppRegistry
     private nonisolated let config: Config
@@ -51,6 +55,7 @@ public final class AXWindowBackend: WindowBackend {
     private var periodic: Task<Void, Never>?
     private var debounce: Task<Void, Never>?
     private var signals: Task<Void, Never>?
+    private var pointerPump: Task<Void, Never>?
     /// What the global mouse monitor last saw. Only ever a hint — see `isMouseDown`.
     private var mouseDown = false
     private var started = false
@@ -87,6 +92,9 @@ public final class AXWindowBackend: WindowBackend {
         let (refreshSignals, refreshSignal) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         self.refreshSignals = refreshSignals
         self.refreshSignal = refreshSignal
+        let (pointerMoves, pointerMoveSignal) = AsyncStream.makeStream(of: CGPoint.self, bufferingPolicy: .bufferingNewest(1))
+        self.pointerMoves = pointerMoves
+        self.pointerMoveSignal = pointerMoveSignal
         // Set once, here: the AX threads' only route back into the backend. Both continuations are
         // immutable `Sendable` values, so the closure races with nothing.
         self.registry = AXAppRegistry(timeoutMs: config.axTimeoutMs) { pid, event in
@@ -198,6 +206,16 @@ public final class AXWindowBackend: WindowBackend {
         }) {
             eventMonitors.append(up)
         }
+        // #234: global monitors omit releases over SpacialShell's own panels/borders; observe local
+        // releases too (returning the event untouched) so border/window drags always end cleanly.
+        if let localUp = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp], handler: { [weak self] event in
+            self?.mouseDown = false
+            self?.continuation.yield(.pointerUp(Self.pointer()))
+            self?.scheduleRefresh()
+            return event
+        }) {
+            eventMonitors.append(localUp)
+        }
         // #28: every other way a hand leaves fullscreen — a Dock right-click menu, a scroll, a
         // trackpad swipe between Spaces — is human input too, or the guard would put the user
         // straight back into the fullscreen Space they just swiped out of. A left-button drag keeps
@@ -212,12 +230,24 @@ public final class AXWindowBackend: WindowBackend {
         }
 
         // #113: where the pointer is, so a border between tiles can be hovered and dragged.
-        // ponytail: every move, unthrottled — the store's hit test is a handful of rects and a drag
-        // coalesces to the newest position; throttle here if the event stream ever shows up in a trace.
+        // Coalesced through `bufferingNewest(1)` at ~60 Hz so high-polling mice / ProMotion drags
+        // neither crowd the discrete `events` buffer (#234) nor wake `WorldStore` 1000×/s.
         if let moved = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged], handler: { [weak self] _ in
-            self?.continuation.yield(.pointerMoved(Self.pointer()))
+            self?.pointerMoveSignal.yield(Self.pointer())
         }) {
             eventMonitors.append(moved)
+        }
+
+        pointerPump = Task { [continuation, pointerMoves] in
+            var last: CGPoint?
+            for await p in pointerMoves {
+                let rounded = CGPoint(x: p.x.rounded(), y: p.y.rounded())
+                if rounded != last {
+                    last = rounded
+                    continuation.yield(.pointerMoved(p))
+                }
+                try? await Task.sleep(for: .milliseconds(16))
+            }
         }
 
         signals = Task { @MainActor [weak self, refreshSignals] in
@@ -249,6 +279,8 @@ public final class AXWindowBackend: WindowBackend {
         periodic?.cancel(); periodic = nil
         debounce?.cancel(); debounce = nil
         signals?.cancel(); signals = nil
+        pointerPump?.cancel(); pointerPump = nil
+        pointerMoveSignal.finish()
         refreshSignal.finish()
         continuation.finish()
     }
@@ -504,9 +536,11 @@ public final class AXWindowBackend: WindowBackend {
         observed: [WindowRef: CGRect],
         stranded: [WindowRef: CGRect] = [:],
         parked: Set<WindowRef> = [],
+        prePark: [WindowRef: CGRect] = [:],
         deadline: TimeInterval = 2,
     ) {
-        let frames = TerminationRestore.frames(world: world, displays: displays, observed: observed, stranded: stranded, parked: parked)
+        let frames = TerminationRestore.frames(
+            world: world, displays: displays, observed: observed, stranded: stranded, parked: parked, prePark: prePark)
         if frames.isEmpty, !parked.isEmpty || !stranded.isEmpty {
             Self.log.error("termination restore: no display to put \(parked.count + stranded.count) parked windows on")
         }

@@ -48,6 +48,7 @@ final class AXApp: @unchecked Sendable {
     /// the process lives.
     let systemCategory: String?
     let nsApp: NSRunningApplication
+    private let timeoutSeconds: Float
 
     private let onEvent: @Sendable (AXAppEvent) -> Void
 
@@ -78,10 +79,12 @@ final class AXApp: @unchecked Sendable {
     private init(
         _ nsApp: NSRunningApplication,
         _ axApp: AXUIElement,
+        timeoutSeconds: Float,
         thread: Thread,
         onEvent: @escaping @Sendable (AXAppEvent) -> Void,
     ) {
         self.nsApp = nsApp
+        self.timeoutSeconds = timeoutSeconds
         self.pid = nsApp.processIdentifier
         self.bundleID = nsApp.bundleIdentifier
         self.systemCategory = nsApp.bundleURL.flatMap(Bundle.init(url:))?
@@ -119,11 +122,15 @@ final class AXApp: @unchecked Sendable {
         let thread = Thread {
             $axTaskLocalAppThreadToken.withValue(AxAppThreadToken(pid: pid, idForDebug: app.idForDebug)) {
                 let axApp = AXUIElementCreateApplication(pid)
+                let timeoutSeconds = Float(timeoutMs) / 1000
                 // Our addition (spec §7.1, ruling 3): AeroSpace has no messaging timeout, so a
                 // wedged app strands its thread forever. Timeouts surface as
-                // `kAXErrorCannotComplete`, which we map to `BackendError.timeout`.
-                _ = AXUIElementSetMessagingTimeout(axApp, Float(timeoutMs) / 1000)
-                let instance = AXApp(app, axApp, thread: Thread.current, onEvent: onEvent)
+                // `kAXErrorCannotComplete`, which we map to `BackendError.timeout`. Set both on the
+                // app element and system-wide so child window AX handles never fall back to the 6 s
+                // macOS default timeout (#233).
+                _ = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), timeoutSeconds)
+                _ = AXUIElementSetMessagingTimeout(axApp, timeoutSeconds)
+                let instance = AXApp(app, axApp, timeoutSeconds: timeoutSeconds, thread: Thread.current, onEvent: onEvent)
                 future.complete(instance)
                 // AeroSpace runs the loop only `if isGood`, i.e. only when the observers attached
                 // (MacApp.swift:73, 85-92) — their observer source is what keeps the loop alive.
@@ -193,6 +200,11 @@ final class AXApp: @unchecked Sendable {
             return outstanding
         }
         for resume in resumes { resume() }
+        let trackedIds = Array(windows.threadGuarded.keys)
+        for id in trackedIds { WindowIdentities.forget(id) }
+        if !trackedIds.isEmpty {
+            Task { @MainActor in for id in trackedIds { forgetWindowLevel(id) } }
+        }
         appSubscriptions.destroy()
         windows.destroy()
         axApp.destroy()
@@ -226,7 +238,7 @@ final class AXApp: @unchecked Sendable {
     }
 
     /// MacApp.swift:375-383 (`AxWindow.new`). Subscribed the first time a window is seen.
-    private func subscribeWindow(_ ax: AXUIElement, _ job: RunLoopJob) -> [AxSubscription] {
+    private func subscribeWindow(_ ax: AXUIElement, _ job: RunLoopJob) -> (subscriptions: [AxSubscription], shouldRetry: Bool) {
         let handlers: HandlerToNotifKeyMapping = [
             (axNotificationHandler, [
                 kAXUIElementDestroyedNotification,
@@ -237,11 +249,10 @@ final class AXApp: @unchecked Sendable {
                 kAXTitleChangedNotification,
             ]),
         ]
-        switch (try? AxSubscription.bulkSubscribe(nsApp, ax, job, handlers)) ?? .failed(.failure) {
-            case .subscribed(let subscriptions): return subscriptions
-            // No backoff loop here: a window whose observers were refused keeps its element and
-            // is retried on the next `snapshotWindows()`, which the backend runs every 2 s.
-            case .failed: return []
+        switch (try? AxSubscription.bulkSubscribe(nsApp, ax, job, handlers)) ?? .failed(.cannotComplete) {
+            case .subscribed(let subscriptions): return (subscriptions, false)
+            // Retry on the next 2 s `snapshotWindows()` only when the failure was transient (`.cannotComplete`).
+            case .failed(let err): return ([], err == .cannotComplete)
         }
     }
 
@@ -378,10 +389,16 @@ final class AXApp: @unchecked Sendable {
     /// element) and retry the subscription on the next refresh.
     private func registerWindow(id: WindowID, ax: AXUIElement, in map: inout [WindowID: AxWindow], _ job: RunLoopJob) {
         if let existing = map[id] {
-            if existing.subscriptions.isEmpty { existing.subscriptions = subscribeWindow(existing.ax, job) }
+            if existing.subscriptions.isEmpty, existing.retrySubscriptions {
+                let sub = subscribeWindow(existing.ax, job)
+                existing.subscriptions = sub.subscriptions
+                existing.retrySubscriptions = sub.shouldRetry
+            }
             return
         }
-        map[id] = AxWindow(id: id, ax: ax, subscriptions: subscribeWindow(ax, job))
+        _ = AXUIElementSetMessagingTimeout(ax, timeoutSeconds)
+        let sub = subscribeWindow(ax, job)
+        map[id] = AxWindow(id: id, ax: ax, subscriptions: sub.subscriptions, retrySubscriptions: sub.shouldRetry)
     }
 
     /// Returns nil if cancelled part-way, so a half-built list can't be mistaken for the truth.
@@ -438,16 +455,16 @@ final class AXApp: @unchecked Sendable {
     /// carrying the tab bar, and every member reports the same frame.
     private func demoteBackgroundTabs(_ snapshots: [WindowSnapshot]) -> [WindowSnapshot] {
         let map = windows.threadGuarded
-        let tabs = WindowClassifier.backgroundNativeTabs(snapshots.compactMap { s in
+        let leaders = WindowClassifier.backgroundNativeTabLeaders(snapshots.compactMap { s in
             map[s.ref.id].map { (ref: s.ref, frame: s.frame, ax: $0.ax as any AxUiElementMock) }
         })
-        guard !tabs.isEmpty else { return snapshots }
+        guard !leaders.isEmpty else { return snapshots }
         return snapshots.map { s in
-            guard tabs.contains(s.ref) else { return s }
+            guard let leader = leaders[s.ref] else { return s }
             let demoted = WindowSnapshot(
                 ref: s.ref, frame: s.frame, title: s.title, bundleID: s.bundleID, kind: .ignore,
                 parent: s.parent, isMinimized: s.isMinimized, isFullscreen: s.isFullscreen,
-                onActiveSpace: s.onActiveSpace, isStandard: s.isStandard,
+                onActiveSpace: s.onActiveSpace, isStandard: s.isStandard, nativeTabOf: leader,
             )
             // Keep the cache in step: a tab that stops answering later is replayed from here, and
             // replaying it as `.tile` would re-adopt the very window this just demoted.
@@ -506,15 +523,25 @@ final class AXApp: @unchecked Sendable {
 
     /// size → position → size, wrapped in `AXEnhancedUserInterface = false`.
     func setFrame(_ id: WindowID, _ frame: CGRect) async -> Result<Void, BackendError> {
-        await frameWrite(id) { window, axApp, job in
-            disableAnimations(app: axApp) { writeFrame(window, frame.origin, frame.size, job) }
+        await frameWrite(id) { [self] window, axApp, job in
+            let res = disableAnimations(app: axApp) { writeFrame(window.ax, frame.origin, frame.size, job, record: window) }
+            // #229: when `AXSize` is read-only (`sizeSettable == false`), `writeFrame` skips `setSize`
+            // and only writes `AXPosition`. If the window was already at `frame.origin` (Pass 2 of
+            // `#164` `Refusal` confirmation), macOS sends no notification; emit the actual frame so
+            // `WindowEchoes` confirms the refusal and centres the fixed-size window in its tile.
+            if case .success = res, window.sizeSettable == false,
+               let actual = window.ax.frameOrNil(),
+               abs(actual.width - frame.width) > 1 || abs(actual.height - frame.height) > 1 {
+                onEvent(.resized(id, actual))
+            }
+            return res
         }
     }
 
     /// Position only — parking and unparking preserve the size (spec §7.4).
     func setPosition(_ id: WindowID, _ origin: CGPoint) async -> Result<Void, BackendError> {
         await frameWrite(id) { window, axApp, job in
-            disableAnimations(app: axApp) { writeFrame(window, origin, nil, job) }
+            disableAnimations(app: axApp) { writeFrame(window.ax, origin, nil, job, record: window) }
         }
     }
 
@@ -529,12 +556,13 @@ final class AXApp: @unchecked Sendable {
             pendingFrameJobs.removeValue(forKey: id)?.cancel()
             guard let thread else { return false }
             thread.runInLoopAsync(job: RunLoopJob(.nonCancellable), autoCheckCancelled: false) { [self] job in
-                guard let ax = windows.threadGuarded[id]?.ax ?? WindowIdentities.element(for: id) else {
+                let record = windows.threadGuarded[id]
+                guard let ax = record?.ax ?? WindowIdentities.element(for: id) else {
                     done(.failure(.notFound))
                     return
                 }
                 done(disableAnimations(app: axApp.threadGuarded) {
-                    TerminationRestore.place(frame, write: { writeFrame(ax, $0, $1, job) }, origin: { ax.get(Ax.topLeftCornerAttr) })
+                    TerminationRestore.place(frame, write: { writeFrame(ax, $0, $1, job, record: record) }, origin: { ax.get(Ax.topLeftCornerAttr) })
                 })
             }
             return true
@@ -546,7 +574,7 @@ final class AXApp: @unchecked Sendable {
     /// (AeroSpace's `setFrameJobs`, MacApp.swift:150-156).
     private func frameWrite(
         _ id: WindowID,
-        _ body: @escaping @Sendable (AXUIElement, AXUIElement, RunLoopJob) -> Result<Void, BackendError>,
+        _ body: @escaping @Sendable (AxWindow, AXUIElement, RunLoopJob) -> Result<Void, BackendError>,
     ) async -> Result<Void, BackendError> {
         await runOnAppThread(dedupKey: id, fallback: { Result<Void, BackendError>.failure(.notFound) }) { [self] job in
             // Superseded (or the awaiting task was cancelled) *before the first AX call*. Reported
@@ -556,7 +584,7 @@ final class AXApp: @unchecked Sendable {
             // app does accumulate real failures.
             if job.isCancelled { return .success(()) }
             guard let window = windows.threadGuarded[id] else { return .failure(.notFound) }
-            return body(window.ax, axApp.threadGuarded, job)
+            return body(window, axApp.threadGuarded, job)
         }
     }
 
@@ -621,17 +649,16 @@ final class AXApp: @unchecked Sendable {
         return result
     }
 
-    /// MacApp.swift:102-110 (`closeAndUnregisterAxWindow`): press the close button and forget
-    /// the window so no queued write outlives it.
+    /// MacApp.swift:102-110 (`closeAndUnregisterAxWindow`): press the close button while keeping
+    /// `AxWindow` and its `kAXUIElementDestroyedNotification` observer alive (#239) until macOS
+    /// actually destroys the window (or leaves its ID stable if an unsaved-changes sheet cancels close).
     func close(_ id: WindowID) async -> Result<Void, BackendError> {
         stateLock.withLock { pendingFrameJobs.removeValue(forKey: id)?.cancel() }
         return await runOnAppThread(fallback: { Result<Void, BackendError>.failure(.notFound) }) { [self] job in
             if job.isCancelled { return .failure(.timeout) }
             guard let window = windows.threadGuarded[id] else { return .failure(.notFound) }
             guard let closeButton = window.ax.get(Ax.closeButtonAttr) else { return .failure(.notFound) }
-            let err = AXUIElementPerformAction(closeButton.cast, kAXPressAction as CFString)
-            if err == .success { windows.threadGuarded.removeValue(forKey: id) }
-            return err.asBackendResult
+            return AXUIElementPerformAction(closeButton.cast, kAXPressAction as CFString).asBackendResult
         }
     }
 
@@ -696,11 +723,15 @@ private final class AxWindow {
     var windowLevel: MacOsWindowLevel?
     /// Last snapshot built from readable attributes, reused when the app stops answering.
     var lastSnapshot: WindowSnapshot?
+    /// Cached `AXUIElementIsAttributeSettable(AXSize)` result so `setFrame` avoids an extra IPC per write.
+    var sizeSettable: Bool?
+    var retrySubscriptions: Bool
 
-    init(id: WindowID, ax: AXUIElement, subscriptions: [AxSubscription]) {
+    init(id: WindowID, ax: AXUIElement, subscriptions: [AxSubscription], retrySubscriptions: Bool = false) {
         self.id = id
         self.ax = ax
         self.subscriptions = subscriptions
+        self.retrySubscriptions = retrySubscriptions
     }
 }
 
@@ -732,6 +763,14 @@ extension AXUIElement {
         guard let value = attr.setter(value) else { return .failure }
         return AXUIElementSetAttributeValue(self, attr.key as CFString, value)
     }
+
+    /// #229: false only when macOS explicitly reports the attribute as read-only (e.g. `AXSize`
+    /// on FL Studio and other fixed-size / custom-chrome windows). A failed query (timeout, dead
+    /// element) falls through to the write so its real `AXError` is still reported.
+    fileprivate func mayWrite<Attr: WritableAttr>(_ attr: Attr) -> Bool {
+        var settable: DarwinBoolean = true
+        return AXUIElementIsAttributeSettable(self, attr.key as CFString, &settable) != .success || settable.boolValue
+    }
 }
 
 extension AXError {
@@ -745,6 +784,30 @@ extension AXError {
     }
 }
 
+/// #229: pure frame-write ordering (AeroSpace #143, #335: size → position → size), skipping size
+/// writes when the window reports `AXSize` as read-only and a position is being written. Fixed-size
+/// and custom-chrome windows (FL Studio, Calculator) answer `settable(AXSize) == false` and return
+/// `kAXErrorFailure` on size writes even when `AXPosition` succeeds, which would otherwise count as
+/// 3 failed writes and retire the window.
+func writeFrameSteps(
+    topLeft: CGPoint?,
+    size: CGSize?,
+    sizeSettable: () -> Bool,
+    isCancelled: () -> Bool,
+    setSize: (CGSize) -> AXError,
+    setPosition: (CGPoint) -> AXError,
+) -> Result<Void, BackendError> {
+    let writableSize: CGSize? = if let size, topLeft == nil || sizeSettable() { size } else { nil }
+    var err = AXError.success
+    func record(_ e: AXError) { if err == .success { err = e } }
+    if let writableSize { record(setSize(writableSize)) }
+    guard !isCancelled(), let topLeft else { return err.asBackendResult }
+    record(setPosition(topLeft))
+    guard !isCancelled() else { return err.asBackendResult }
+    if let writableSize { record(setSize(writableSize)) }
+    return err.asBackendResult
+}
+
 /// MacApp.swift:421-429. Set size, then position, then size again — the order matters
 /// (AeroSpace #143, #335). Cancellation stops further writes but never rewrites the outcome: the
 /// first `AXError` is reported so a wedged app's partial writes count as the failures they are.
@@ -753,15 +816,24 @@ private func writeFrame(
     _ topLeft: CGPoint?,
     _ size: CGSize?,
     _ job: RunLoopJob,
+    record: AxWindow? = nil,
 ) -> Result<Void, BackendError> {
-    var err = AXError.success
-    func record(_ e: AXError) { if err == .success { err = e } }
-    if let size { record(window.setChecked(Ax.sizeAttr, size)) }
-    guard !job.isCancelled, let topLeft else { return err.asBackendResult }
-    record(window.setChecked(Ax.topLeftCornerAttr, topLeft))
-    guard !job.isCancelled else { return err.asBackendResult }
-    if let size { record(window.setChecked(Ax.sizeAttr, size)) }
-    return err.asBackendResult
+    writeFrameSteps(
+        topLeft: topLeft,
+        size: size,
+        sizeSettable: {
+            if let cached = record?.sizeSettable { return cached }
+            var settable: DarwinBoolean = true
+            guard AXUIElementIsAttributeSettable(window, Ax.sizeAttr.key as CFString, &settable) == .success else {
+                return true
+            }
+            record?.sizeSettable = settable.boolValue
+            return settable.boolValue
+        },
+        isCancelled: { job.isCancelled },
+        setSize: { window.setChecked(Ax.sizeAttr, $0) },
+        setPosition: { window.setChecked(Ax.topLeftCornerAttr, $0) },
+    )
 }
 
 /// MacApp.swift:431-445. Some undocumented magic, restored afterwards.

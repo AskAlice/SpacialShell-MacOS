@@ -36,6 +36,7 @@ final class AxSubscription {
     ) throws -> AxSubscribeResult {
         var result: [AxSubscription] = []
         var visitedNotifKeys: Set<String> = []
+        var lastErr: AXError = .failure
         for (handler, notifKeys) in handlerToNotifKeyMapping {
             try job.checkCancellation()
             guard let obs = AXObserver.new(nsApp.processIdentifier, handler) else { return .failed(.failure) }
@@ -44,12 +45,20 @@ final class AxSubscription {
                 try job.checkCancellation()
                 assert(visitedNotifKeys.insert(key).inserted)
                 let err = try subscription.subscribe(key)
-                if err != .success { return .failed(err) }
+                if err == .cannotComplete {
+                    // Transient launch / timeout: fail the batch so the caller retries later.
+                    return .failed(.cannotComplete)
+                }
+                if err != .success {
+                    lastErr = err
+                }
             }
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
-            result.append(subscription)
+            if !subscription.notifKeys.isEmpty {
+                CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
+                result.append(subscription)
+            }
         }
-        return .subscribed(result)
+        return result.isEmpty ? .failed(lastErr) : .subscribed(result)
     }
 
     deinit {

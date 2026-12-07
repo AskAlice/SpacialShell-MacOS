@@ -60,20 +60,29 @@ enum WindowClassifier {
     static func backgroundNativeTabs(
         _ windows: [(ref: Ref, frame: CGRect, ax: any AxUiElementMock)],
     ) -> Set<Ref> {
+        Set(backgroundNativeTabLeaders(windows).keys)
+    }
+
+    /// Maps each background native macOS tab to its group's representative (lowest `WindowID`).
+    static func backgroundNativeTabLeaders(
+        _ windows: [(ref: Ref, frame: CGRect, ax: any AxUiElementMock)],
+    ) -> [Ref: Ref] {
         var carriers: [(ref: Ref, frame: CGRect, tabs: Int)] = []
         var plain: [(ref: Ref, frame: CGRect)] = []
         for w in windows {
             if let tabs = nativeTabBarCount(w.ax) { carriers.append((w.ref, w.frame, tabs)) }
             else { plain.append((w.ref, w.frame)) }
         }
-        guard !carriers.isEmpty else { return [] }
-        var demoted: Set<Ref> = []
+        guard !carriers.isEmpty else { return [:] }
+        var leaders: [Ref: Ref] = [:]
         for carrier in carriers {
             let group = [carrier.ref] + plain.filter { $0.frame == carrier.frame }.map { $0.ref }
             guard group.count == carrier.tabs else { continue }
-            demoted.formUnion(group.sorted { $0.id < $1.id }.dropFirst())
+            let sorted = group.sorted { $0.id < $1.id }
+            let leader = sorted[0]
+            for sibling in sorted.dropFirst() { leaders[sibling] = leader }
         }
-        return demoted
+        return leaders
     }
 
     /// The number of tabs in this window's native tab bar — a top-level `AXTabGroup` whose

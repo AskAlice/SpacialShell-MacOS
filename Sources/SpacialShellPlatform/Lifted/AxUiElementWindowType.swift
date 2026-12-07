@@ -148,6 +148,15 @@ extension AxUiElementMock {
             return false
         }
 
+        // #229: FL Studio's custom macOS windowing exposes every window — main, settings, and
+        // detached plugins — with AXSubrole = AXUnknown and no standard titlebar buttons. Manage
+        // normal (0) and detached plugin (3 / `.alwaysOnTopWindow`) windows as floating, while
+        // rejecting high-level popup menus/tooltips (`windowLevel >= 8`, e.g. 25 / 101).
+        if id == .flStudio {
+            if case .unknown(let raw) = windowLevel, raw >= 8 { return false }
+            return true
+        }
+
         if id?.isFirefox != true {
             return isWindowHeuristicOld(axApp: axApp, id)
         }
