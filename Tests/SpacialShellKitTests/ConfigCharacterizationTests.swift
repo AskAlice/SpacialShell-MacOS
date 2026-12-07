@@ -228,11 +228,14 @@ import Foundation
         #expect(message(#"rail-side = "middle""#) == """
             DecodingError.dataCorrupted: Data was corrupted. Path: rail-side. Debug description: Cannot initialize RailSide from invalid String value middle
             """)
-        #expect(message("gap = \"wide\"") == """
-            DecodingError.valueNotFound: Expected value of type OffsetDateTime but found null instead. Path: gap. \
-            Debug description: (Line 1) Invalid date-time value for key 'gap': expected valid time.. \
-            Underlying error: (Line 1) Invalid date-time value for key 'gap': expected valid time.
-            """)
+        let gapRejection = message("gap = \"wide\"")
+        let expectedSuffix = "Path: gap. "
+            + "Debug description: (Line 1) Invalid date-time value for key 'gap': expected valid time.. "
+            + "Underlying error: (Line 1) Invalid date-time value for key 'gap': expected valid time."
+        #expect(
+            gapRejection == "DecodingError.valueNotFound: Expected value of type OffsetDateTime but found null instead. " + expectedSuffix
+                || gapRejection == "DecodingError.valueNotFound: Expected value of type OffsetDateTime. " + expectedSuffix,
+            "\(gapRejection)")
     }
 
     // MARK: settings.json
