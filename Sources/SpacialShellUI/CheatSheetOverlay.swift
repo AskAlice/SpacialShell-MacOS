@@ -16,25 +16,55 @@ public final class CheatSheetController {
     private let panel = PanelWindow()
     private var host: NSHostingView<CheatSheetView>?
     private var config: Config
+    private var focusedDisplay: DisplayID?
     private var showTask: Task<Void, Never>?
     private var shown = false
     private var gate = CheatSheetGate()
     /// #185: true while the spatial view is open; the sheet never shows over it.
     public var isSuppressed: () -> Bool = { false }
+    public var isShown: Bool { shown }
+    var ignoresMouseEvents: Bool { panel.ignoresMouseEvents }
+    var presentPanel: ((PanelWindow, NSRect) -> Void)?
 
     public init(config: Config) {
         self.config = config
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)   // above everything of ours
+        panel.ignoresMouseEvents = true
     }
 
     public func update(config: Config) {
         self.config = config
-        if shown { present() }   // re-render with the new bindings
+        if shown { present(focusedDisplay: focusedDisplay) }   // re-render with the new bindings
+    }
+
+    public func update(focusedDisplay: DisplayID?) {
+        self.focusedDisplay = focusedDisplay
+        if shown { present(focusedDisplay: focusedDisplay) }
+    }
+
+    public func show(focusedDisplay: DisplayID? = nil) {
+        if let focusedDisplay { self.focusedDisplay = focusedDisplay }
+        present(focusedDisplay: focusedDisplay ?? self.focusedDisplay)
+    }
+
+    public func toggle(focusedDisplay: DisplayID? = nil) {
+        if shown {
+            hide()
+        } else {
+            show(focusedDisplay: focusedDisplay)
+        }
+    }
+
+    public func hide() {
+        showTask?.cancel()
+        showTask = nil
+        dismiss()
     }
 
     /// Fed from the tap thread via a main-actor hop. The modifier of interest is the preset's:
     /// bare Fn under the `fn` preset, bare ⌃⌥ under `ctrl-alt`.
-    public func flagsChanged(_ flags: CGEventFlags) {
+    public func flagsChanged(_ flags: CGEventFlags, focusedDisplay: DisplayID? = nil) {
+        if let focusedDisplay { self.focusedDisplay = focusedDisplay }
         if gate.modifier(bare: isBare(flags), suppressed: isSuppressed()) {
             guard showTask == nil, !shown else { return }
             showTask = Task { [weak self] in
@@ -42,7 +72,7 @@ public final class CheatSheetController {
                 guard !Task.isCancelled, let self else { return }
                 // The spatial view may have opened during the wait: this hold is then spent.
                 guard !self.isSuppressed() else { self.gate.spatialOpened(modifierHeld: true); return }
-                self.present()
+                self.present(focusedDisplay: self.focusedDisplay)
             }
         } else {
             showTask?.cancel(); showTask = nil
@@ -75,17 +105,33 @@ public final class CheatSheetController {
         showTask?.cancel(); showTask = nil
     }
 
-    private func present() {
+    static func resolveScreen(for focusedDisplay: DisplayID?,
+                              screens: [NSScreen] = NSScreen.screens,
+                              main: NSScreen? = NSScreen.main,
+                              uuidFor: (NSScreen) -> DisplayID = DisplayTopology.uuid(for:)) -> NSScreen? {
+        if let focusedDisplay, let matched = screens.first(where: { uuidFor($0) == focusedDisplay }) {
+            return matched
+        }
+        return main ?? screens.first
+    }
+
+    private func present(focusedDisplay: DisplayID? = nil) {
         shown = true
-        let vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? .zero
+        let screen = Self.resolveScreen(for: focusedDisplay ?? self.focusedDisplay)
+        let vf = screen?.visibleFrame ?? .zero
         // #87: it floats over everything, so the whole visible frame is its to fit.
         let (view, size) = CheatSheetView.fitting(Self.grouped(CheatSheet.rows(for: config)), in: vf.width)
         let host = NSHostingView(rootView: view)
         self.host = host
         panel.contentView = host
-        panel.setFrame(NSRect(x: vf.midX - size.width / 2, y: vf.midY - size.height / 2,
-                              width: size.width, height: size.height), display: true)
-        panel.orderFrontRegardless()
+        let frame = NSRect(x: vf.midX - size.width / 2, y: vf.midY - size.height / 2,
+                           width: size.width, height: size.height)
+        if let presentPanel {
+            presentPanel(panel, frame)
+        } else {
+            panel.setFrame(frame, display: true)
+            panel.orderFrontRegardless()
+        }
     }
 
     private func dismiss() {

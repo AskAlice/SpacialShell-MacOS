@@ -138,7 +138,12 @@ final class AppRuntime: NSObject, NSApplicationDelegate {
         persistence.enabled = config.persistState
         termination.persists(persistence.writes)
         let restored = persistence.reads ? (try? PersistedState.load(from: Paths.stateFile)) ?? nil : nil
-        let topology = DisplayTopology.current()
+        // #235: `NSScreen.screens` can be transiently empty at login/wake (matching C1 in `AXWindowBackend`).
+        var topology = DisplayTopology.current()
+        for _ in 0..<6 where topology.isEmpty {
+            try? await Task.sleep(for: .milliseconds(500))
+            topology = DisplayTopology.current()
+        }
         let seeded = World.seeded(screens: topology.map(\.id), config: config)
         let initial = restored?.restore(into: seeded, main: topology.first(where: \.isMain)?.id, order: config.categoryOrder) ?? seeded
         log.info("world on \(initial.screenOrder.count) screen(s), restored=\(restored != nil)")
@@ -170,12 +175,16 @@ final class AppRuntime: NSObject, NSApplicationDelegate {
                 self?.overview?.update(world: world, snapshot: snapshot)
                 self?.spatial?.update(world: world, snapshot: snapshot)
                 self?.appWindows?.update(world: world, snapshot: snapshot)
+                self?.cheatSheet?.update(focusedDisplay: world.focus.screen)
                 self?.layouts?.update(world: world)
             }
         }
         self.store = store
         termination.arm(store: store, backend: backend)
         termination.arm(watchers: watchers)
+        termination.arm(onTerminate: { [weak self] in
+            Task { @MainActor in self?.saveTask?.cancel() }
+        })
 
         // The shell panels and the overview (M2). Wired before the store starts so the first
         // reconcile's onChange already reaches them; they draw nothing until that first world
@@ -197,8 +206,9 @@ final class AppRuntime: NSObject, NSApplicationDelegate {
         let appWindows = AppWindowSwitcherController(appMeta: appMeta) { command in
             Task { await store.run(command) }
         }
-        appWindows.onModal = { tap.update(modal: $0) }
-        overview.onModal = { tap.update(modal: $0) }   // #205
+        spatial.attach(hotkeyTap: tap)
+        appWindows.onModal = { tap.update(modal: $0, forKey: "appWindows") }
+        overview.onModal = { tap.update(modal: $0, forKey: "overview") }   // #205, #242
         self.appWindows = appWindows
 
         // Same rule: captured directly, never through `self`. `onChange` hops back onto the main
@@ -282,6 +292,7 @@ final class AppRuntime: NSObject, NSApplicationDelegate {
             case .reload:
                 gate.quit(relaunching: Bundle.main.bundleURL)   // #194
             default:
+                Task { @MainActor in spatial.handle(command: command) }
                 Task { await store.run(command) }
             }
         }
@@ -298,7 +309,10 @@ final class AppRuntime: NSObject, NSApplicationDelegate {
         }
         watchers.start(DockAttention { shell.update(attention: $0) }, "Dock attention", config: config)
 
-        log.info("stage 6/8: starting the backend and the store")
+        log.info("stage 6/8: installing signal handlers and starting backend + store")
+        // #235: install signal handlers *before* `store.start()` parks background windows, so a
+        // SIGTERM arriving mid-boot still runs `TerminationGate` and unparks everything cleanly.
+        installSignalHandlers()
         backend.start()
         await store.start()
 
@@ -435,9 +449,8 @@ final class AppRuntime: NSObject, NSApplicationDelegate {
         })
         watchers.start(secureInput, "the secure input watch", config: config)
 
-        log.info("stage 8/8: config watch and signal handlers")
+        log.info("stage 8/8: config watch")
         watchConfig()
-        installSignalHandlers()
         refreshKarabiner()   // #196: a new build may live at a new path
         log.info("SpacialShell running")
     }
@@ -630,7 +643,9 @@ final class AppRuntime: NSObject, NSApplicationDelegate {
     // MARK: - State
 
     private func scheduleSave(_ world: World) {
-        guard persistence.writes else { return }   // #139
+        // #235: never overwrite a non-empty `state.json` from a transient 0-display world, and never
+        // race `TerminationGate`'s synchronous `saveFinalState`.
+        guard persistence.writes, !world.screenOrder.isEmpty, !termination.isTerminating else { return }   // #139, #235
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: Self.saveDebounce)
@@ -640,7 +655,7 @@ final class AppRuntime: NSObject, NSApplicationDelegate {
             let tables = await self?.store?.currentWindowTables() ?? (bundleIDs: [:], titles: [:])
             // #139: checked again here, on the main actor like `resetState`, so a reset or a switch
             // to off during the awaits above cannot be followed by one last write.
-            guard !Task.isCancelled, self?.persistence.writes == true else { return }
+            guard !Task.isCancelled, self?.persistence.writes == true, self?.termination.isTerminating == false else { return }
             do {
                 try PersistedState(world: world, placements: placements, movedApps: movedApps,
                                    bundleIDs: tables.bundleIDs, titles: tables.titles).save(to: Paths.stateFile)
@@ -734,6 +749,7 @@ final class TerminationGate: @unchecked Sendable {
     private var ipc: IPCServer?
     private var watchers: Watchers?
     private var tracing: TracerProviderSdk?
+    private var onTerminateHook: (@Sendable () -> Void)?
     private var didTerminate = false
     /// #194: a plain quit (or an AppKit termination) arrived while a reload was under way; it wins.
     private var relaunchCancelled = false
@@ -768,6 +784,10 @@ final class TerminationGate: @unchecked Sendable {
 
     func arm(tracing: TracerProviderSdk?) {
         lock.lock(); self.tracing = tracing; lock.unlock()
+    }
+
+    func arm(onTerminate: @escaping @Sendable () -> Void) {
+        lock.lock(); self.onTerminateHook = onTerminate; lock.unlock()
     }
 
     /// Once true, command sources that cannot be stopped from this queue (the trackpad monitor is
@@ -825,8 +845,9 @@ final class TerminationGate: @unchecked Sendable {
         didTerminate = true
         restoring.enter()
         let store = self.store, backend = self.backend, tap = self.tap, ipc = self.ipc, tracing = self.tracing
-        let watchers = self.watchers
+        let watchers = self.watchers, onTerminate = self.onTerminateHook
         lock.unlock()
+        onTerminate?()
         // #148: last, after the windows are back — the flush waits on the network, bounded by the
         // exporter's timeout. It sends the spans of this very shutdown too.
         defer { tracing?.shutdown() }
@@ -839,12 +860,14 @@ final class TerminationGate: @unchecked Sendable {
         guard let store, let backend else { return }
 
         let export = Box<TerminationExport>()
+        let preParks = Box<[WindowRef: CGRect]>()
         let exported = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
             // #190: stopped first, so nothing the store does can undo the restore below — the
             // restore's own writes echo back to it as moves to snap back, i.e. to park again.
             await store.stop()
             export.value = await store.exportForTermination()
+            preParks.value = await store.currentPreParks()
             exported.signal()
         }
         if !wait(exported, Self.exportBudget, onMainThread: onMainThread) {
@@ -858,11 +881,11 @@ final class TerminationGate: @unchecked Sendable {
             // the restore moves every window off its workspace, so a save after it would persist
             // a layout that no longer matches anything. #139: skipped when persistence is off or
             // was reset; the restore below still runs.
-            if lock.withLock({ writesState }) { saveFinalState(e) }
+            if lock.withLock({ writesState }) && !e.world.screenOrder.isEmpty { saveFinalState(e) }
             Self.log.info("restoring windows before exit")
             backend.restoreAllForTermination(
                 world: e.world, displays: e.displays, observed: e.observed, stranded: e.stranded,
-                parked: e.parked, deadline: Self.restoreBudget)
+                parked: e.parked, prePark: preParks.value ?? [:], deadline: Self.restoreBudget)
         }
 
         // `AXWindowBackend.stop()` and the watchers' are main-actor isolated. On the main thread we

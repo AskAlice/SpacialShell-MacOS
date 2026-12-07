@@ -40,7 +40,7 @@ final class OverviewDriver: ObservableObject {
 }
 
 struct OverviewView: View {
-    let windows: [OverviewWindowItem]
+    var windows: [OverviewWindowItem]
     let apps: [OverviewAppItem]
     var thumbnails: [SpacialShellProtocol.WindowRef: NSImage] = [:]
     let onSelectWindow: (SpacialShellProtocol.WindowRef) -> Void
@@ -72,6 +72,14 @@ struct OverviewView: View {
         query.isEmpty ? apps : apps.filter { $0.name.localizedCaseInsensitiveContains(query) }
     }
 
+    static func shouldHandleArrow(_ key: KeyEquivalent, modifiers: EventModifiers, query: String) -> Bool {
+        let realModifiers: EventModifiers = [.shift, .option, .command, .control]
+        if key == .leftArrow || key == .rightArrow {
+            return modifiers.isDisjoint(with: realModifiers) && query.isEmpty
+        }
+        return modifiers.isDisjoint(with: realModifiers)
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             HStack(spacing: 8) {
@@ -82,6 +90,9 @@ struct OverviewView: View {
                     .focused($searchFocused)
                     .onSubmit(openSelection)
                     .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
+                        guard Self.shouldHandleArrow(press.key, modifiers: press.modifiers, query: query) else {
+                            return .ignored
+                        }
                         switch press.key {
                         case .upArrow: selection.move(.up)
                         case .downArrow: selection.move(.down)
@@ -134,6 +145,7 @@ struct OverviewView: View {
         .onAppear { searchFocused = true; selection = GridSelection(sections: sections); pointer = NSEvent.mouseLocation }
         // A new search starts at its first result, as Spotlight's does.
         .onChange(of: query) { selection = GridSelection(sections: sections) }
+        .onChange(of: windows.map(\.id)) { selection.resize(sections) }
         // #205: Fn+Tab held — Tab and ⇧Tab step through every result, letting go opens it.
         .onChange(of: driver.steps) { selection.step(forward: !driver.reverse) }
         .onChange(of: driver.opens) { openSelection() }

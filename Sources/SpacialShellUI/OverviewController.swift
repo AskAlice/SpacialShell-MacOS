@@ -16,7 +16,9 @@ public final class OverviewController {
     private let send: @Sendable (Command) -> Void
     private var world: World?
     private var titles: [SpacialShellProtocol.WindowRef: String] = [:]
-    private var isOpen = false
+    private(set) var isOpen = false
+    /// Test seam: overrides ordering the panel on screen so unit tests never flash a real window.
+    var presentPanel: ((NSPanel, NSRect?) -> Void)?
     /// #205: opened with Fn (or ⌃⌥) still down, held like alt-tab until it is let go.
     private var hold: OverviewHold?
     private var driver = OverviewDriver()
@@ -41,7 +43,20 @@ public final class OverviewController {
     public func update(world: World, snapshot: ShellSnapshot) {
         self.world = world
         titles = snapshot.titles
+        appMeta.note(placeholders: world.placeholders)
+        guard isOpen, let host else { return }
+        let windows = buildSections(world)
+        host.rootView.windows = windows
+        host.rootView.thumbnails = Self.thumbnails(for: windows)
+        let thumbs = WindowThumbnails.shared
+        ThumbnailRefresher.shared.refresh(
+            ThumbnailRefresh.onOverview(windows.map(\.ref), in: world, isStale: thumbs.isStale)) { [weak self] in
+            guard let self, self.isOpen, let host = self.host else { return }
+            host.rootView.thumbnails = Self.thumbnails(for: host.rootView.windows)
+        }
     }
+
+    var displayedWindows: [OverviewWindowItem] { host?.rootView.windows ?? [] }
 
     public func toggle() {
         isOpen ? close() : open()
@@ -50,7 +65,7 @@ public final class OverviewController {
     private func open() {
         guard let world else { return }
         isOpen = true
-        let windows = windowItems(world)
+        let windows = buildSections(world)
         let thumbs = WindowThumbnails.shared
         driver = OverviewDriver()
         hold = OverviewHold(held: keyboard())
@@ -78,12 +93,18 @@ public final class OverviewController {
         // (bottom-left y-up) — the overview never touches AX geometry.
         let screen = NSScreen.screens.first { DisplayTopology.uuid(for: $0) == world.focus.screen }
             ?? NSScreen.main ?? NSScreen.screens.first
-        if let vf = screen?.visibleFrame {
-            let s = Self.panelSize
-            panel.setFrame(NSRect(x: vf.midX - s.width / 2, y: vf.minY + vf.height * 0.62 - s.height / 2,
-                                  width: s.width, height: s.height), display: true)
+        let targetFrame: NSRect? = screen.map { s in
+            let vf = s.visibleFrame
+            let sz = Self.panelSize
+            return NSRect(x: vf.midX - sz.width / 2, y: vf.minY + vf.height * 0.62 - sz.height / 2,
+                          width: sz.width, height: sz.height)
         }
-        panel.makeKeyAndOrderFront(nil)
+        if let presentPanel {
+            presentPanel(panel, targetFrame)
+        } else {
+            if let targetFrame { panel.setFrame(targetFrame, display: true) }
+            panel.makeKeyAndOrderFront(nil)
+        }
 
         // #189: after the first frame is drawn from the cache, take what is missing or stale, a
         // few windows at a time, and swap each batch's pictures in as it lands. A landing from an
@@ -150,19 +171,40 @@ public final class OverviewController {
 
     // MARK: - Data
 
-    private func windowItems(_ world: World) -> [OverviewWindowItem] {
+    static func isDefaultWorkspaceName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "Workspace" { return true }
+        if trimmed.hasPrefix("Workspace ") {
+            let rest = trimmed.dropFirst("Workspace ".count)
+            return !rest.isEmpty && rest.allSatisfy(\.isNumber)
+        }
+        return false
+    }
+
+    static func workspaceLabel(_ ws: Workspace, categoryOf: (Int32) -> AppCategory?) -> String {
+        guard isDefaultWorkspaceName(ws.name) else { return ws.name }
+        let category = AppCategories.rowCategory(ws.category, windows: ws.windows, categoryOf: categoryOf)
+        return AppCategories.rowTitle(name: ws.name, category: category, isTrailingEmpty: false)
+    }
+
+    func buildSections(_ world: World, categoryOverride: ((Int32) -> AppCategory?)? = nil) -> [OverviewWindowItem] {
+        appMeta.note(placeholders: world.placeholders)
+        let lookupCategory = categoryOverride ?? { [appMeta] pid in appMeta.meta(for: pid).category }
         var out: [OverviewWindowItem] = []
         for (n, sid) in world.screenOrder.enumerated() {
             guard let screen = world.screens[sid] else { continue }
             for ws in screen.workspaces {
-                for w in ws.windows {
+                let wsTitle = Self.workspaceLabel(ws, categoryOf: lookupCategory)
+                // Filter out unseen placeholders (`!w.isPlaceholder`) and attached child sheets
+                // (`world.owner(of: w) == nil`, matching `world.tabs(in:)`).
+                for w in world.tabs(in: ws) where !w.isPlaceholder && world.owner(of: w) == nil {
                     let meta = appMeta.meta(for: w.pid)
-                    let place = world.screenOrder.count > 1 ? "\(ws.name) · screen \(n + 1)" : ws.name
+                    let place = world.screenOrder.count > 1 ? "\(wsTitle) · screen \(n + 1)" : wsTitle
                     out.append(OverviewWindowItem(ref: w, name: titles[w] ?? meta.name, app: meta.name, detail: place, icon: meta.icon))
                 }
             }
         }
-        for w in world.ephemeral {
+        for w in world.ephemeral.sorted(by: { $0.id < $1.id }) where !w.isPlaceholder && world.owner(of: w) == nil {
             let meta = appMeta.meta(for: w.pid)
             out.append(OverviewWindowItem(ref: w, name: titles[w] ?? meta.name, app: meta.name, detail: "visitor", icon: meta.icon))
         }

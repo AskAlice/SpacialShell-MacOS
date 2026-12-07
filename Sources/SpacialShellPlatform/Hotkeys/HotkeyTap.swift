@@ -35,6 +35,35 @@ public final class HotkeyTap: @unchecked Sendable {
 
     private static let log = Logger(subsystem: "sh.emu.SpacialShell", category: "hotkeys")
 
+    private struct RecordingSuppression: Sendable {
+        var activeRecorders = 0
+        var manualOverride = false
+        var isActive: Bool { activeRecorders > 0 || manualOverride }
+    }
+    private static let recordingSuppression = OSAllocatedUnfairLock(initialState: RecordingSuppression())
+
+    /// True while a shortcut recorder (`ChordRecorder`) is listening for a chord, causing the tap
+    /// to pass key events through to the app instead of consuming bound chords.
+    public static var isRecordingShortcut: Bool {
+        recordingSuppression.withLock { $0.isActive }
+    }
+
+    /// Explicitly enables or clears shortcut-recording suppression.
+    public static func setRecordingActive(_ active: Bool) {
+        recordingSuppression.withLock { state in
+            state.manualOverride = active
+            if !active { state.activeRecorders = 0 }
+        }
+    }
+
+    public static func beginRecording() {
+        recordingSuppression.withLock { $0.activeRecorders += 1 }
+    }
+
+    public static func endRecording() {
+        recordingSuppression.withLock { $0.activeRecorders = max(0, $0.activeRecorders - 1) }
+    }
+
     /// Health poll interval; also how long a tap can stay dead before we notice. 1 s, not 5: while
     /// the tap is off, Globe+S goes to Type to Siri (#37), so every second dead is a second in which
     /// Fn+S can open Siri. A healthy poll is one `tapIsEnabled` call.
@@ -74,9 +103,16 @@ public final class HotkeyTap: @unchecked Sendable {
     /// happens under it, so the callback's lookup is uncontended in practice.
     private let lock = NSLock()
     private var table: [Chord: Command]
-    /// #188: chords bound only while a held-open surface is up (the app switcher's Esc), looked up
-    /// before `table`. Empty the rest of the time.
-    private var modal: [Chord: Command] = [:]
+    /// #188 / #242: chords and handlers bound only while modal surfaces (`overview`, `appWindows`,
+    /// `spatial`) are open, keyed per surface so closing one never clobbers another.
+    private var modalTables: [String: [Chord: Command]] = [:]
+    private var modalTableOrder: [String] = []
+    private var modalHandlers: [String: @Sendable (CGKeyCode, CGEventFlags) -> Bool] = [:]
+    private var modalHandlerOrder: [String] = []
+    private var lastFlags: CGEventFlags = []
+    private var flagsProvider: @Sendable () -> CGEventFlags = {
+        CGEventSource.flagsState(.combinedSessionState)
+    }
     private var tapPort: CFMachPort?
     private var source: CFRunLoopSource?
     private var health: CFRunLoopTimer?
@@ -157,9 +193,48 @@ public final class HotkeyTap: @unchecked Sendable {
         lock.lock(); self.table = table; lock.unlock()
     }
 
-    /// #188: see `modal`. Pass `[:]` when the surface closes.
+    /// #188: backwards-compatible `"default"` modal chord table. Pass `[:]` when the surface closes.
     public func update(modal: [Chord: Command]) {
-        lock.lock(); self.modal = modal; lock.unlock()
+        update(modal: modal, forKey: "default")
+    }
+
+    /// #242: per-surface modal chord table (`"overview"`, `"appWindows"`, `"spatial"`), evaluated
+    /// most-recently-registered first before `table`. Pass `[:]` when `key`'s surface closes.
+    public func update(modal: [Chord: Command], forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        modalTableOrder.removeAll { $0 == key }
+        if modal.isEmpty {
+            modalTables.removeValue(forKey: key)
+        } else {
+            modalTables[key] = modal
+            modalTableOrder.append(key)
+        }
+    }
+
+    /// Backwards-compatible `"default"` modal key handler.
+    public var modal: (@Sendable (CGKeyCode, CGEventFlags) -> Bool)? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return modalHandlers["default"]
+        }
+        set {
+            setModal("default", newValue)
+        }
+    }
+
+    /// #242: registers or clears a keyed modal key handler (`true` = consume event, `false` = pass
+    /// to remaining modal handlers and chord tables). Multiple surfaces coexist without clobbering.
+    public func setModal(_ key: String, _ handler: (@Sendable (CGKeyCode, CGEventFlags) -> Bool)?) {
+        lock.lock()
+        defer { lock.unlock() }
+        modalHandlerOrder.removeAll { $0 == key }
+        if let handler {
+            modalHandlers[key] = handler
+            modalHandlerOrder.append(key)
+        } else {
+            modalHandlers.removeValue(forKey: key)
+        }
     }
 
     /// Pure: the five modifiers the model knows about, and nothing else. Caps lock, the numeric-pad
@@ -381,6 +456,7 @@ public final class HotkeyTap: @unchecked Sendable {
 
         if ok {
             Self.log.info("event tap re-created")
+            resyncFlags()
             return
         }
         Self.log.error("event tap re-creation failed — Accessibility may have been revoked")
@@ -403,7 +479,10 @@ public final class HotkeyTap: @unchecked Sendable {
             if CGEvent.tapIsEnabled(tap: port) { return }
             Self.log.warning("event tap found disabled by the health poll; re-enabling")
             CGEvent.tapEnable(tap: port, enable: true)
-            if CGEvent.tapIsEnabled(tap: port) { return }
+            if CGEvent.tapIsEnabled(tap: port) {
+                resyncFlags()
+                return
+            }
         }
         guard allowed else { return }
         recreateTap()
@@ -448,7 +527,22 @@ public final class HotkeyTap: @unchecked Sendable {
             guard !stopping else { return }
             Self.log.info("re-arming hotkey tap after \(reason, privacy: .public)")
             healthCheck()
+            resyncFlags()
         }
+    }
+
+    /// Re-reads live session modifier flags so `onFlags` consumers (`SpatialController`,
+    /// `OverviewController`, `CheatSheetController`, `AppWindowSwitcher`) never stay stuck in a
+    /// held state if a modifier was released while the tap was disabled or the screen was locked.
+    private func resyncFlags() {
+        lock.lock()
+        let provider = flagsProvider
+        lock.unlock()
+        let live = provider()
+        lock.lock()
+        lastFlags = live
+        lock.unlock()
+        onFlags?(live)
     }
 
     /// Runs `body` on the tap thread's run loop. `CFRunLoop` is thread-safe for exactly this.
@@ -481,6 +575,7 @@ public final class HotkeyTap: @unchecked Sendable {
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             Self.log.warning(
                 "event tap disabled by \(type == .tapDisabledByTimeout ? "timeout" : "user input", privacy: .public); re-enabled")
+            resyncFlags()
             return passThrough
 
         case .keyDown:
@@ -492,12 +587,22 @@ public final class HotkeyTap: @unchecked Sendable {
                 Self.log.info(
                     "keyDown code=\(code) flags=0x\(String(flags.rawValue, radix: 16), privacy: .public) repeat=\(isRepeat)")
             }
+            if Self.isRecordingShortcut { return passThrough }
             // Ruling 3: never the Globe key itself, never Fn+F1…F20.
             if code == Self.globeKeyCode || code == Self.functionKeyCode { return passThrough }
             let chord = Self.chord(from: flags, keyCode: code)
             if chord.fn && Self.functionRow.contains(code) { return passThrough }
 
-            lock.lock(); let command = modal[chord] ?? table[chord]; lock.unlock()
+            lock.lock()
+            let handlers = modalHandlerOrder.reversed().compactMap { modalHandlers[$0] }
+            let modalCommand = modalTableOrder.reversed().compactMap { modalTables[$0]?[chord] }.first
+            let command = modalCommand ?? table[chord]
+            lock.unlock()
+
+            for handler in handlers {
+                if handler(code, flags) { return nil }
+            }
+
             let decision = Self.decision(isRepeat: isRepeat, bound: command != nil)
             guard decision.swallow else { return passThrough }
             guard decision.fire, let command else {
@@ -508,6 +613,7 @@ public final class HotkeyTap: @unchecked Sendable {
             return nil                                       // consume: the front app never sees it
 
         case .flagsChanged:
+            lock.lock(); lastFlags = event.flags; lock.unlock()
             onFlags?(event.flags)
             return passThrough
 
@@ -559,6 +665,15 @@ public final class HotkeyTap: @unchecked Sendable {
     func _breakerState() -> Breaker {
         lock.lock(); defer { lock.unlock() }
         return breaker
+    }
+
+    func _setFlagsProvider(_ provider: @escaping @Sendable () -> CGEventFlags) {
+        lock.lock(); flagsProvider = provider; lock.unlock()
+    }
+
+    func _lastFlags() -> CGEventFlags {
+        lock.lock(); defer { lock.unlock() }
+        return lastFlags
     }
 }
 

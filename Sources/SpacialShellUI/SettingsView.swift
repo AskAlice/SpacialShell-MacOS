@@ -415,8 +415,12 @@ struct SettingsView: View {
     }
 
     private func keyRow(name: String, label: String, config: Config) -> some View {
-        let bound = KeyBindings.command(named: name).flatMap { CheatSheet.primaryDisplay(for: $0, config: config) }
-        return HStack(spacing: 12) {
+        let cmd = KeyBindings.command(named: name)
+        let bound = cmd.flatMap { CheatSheet.primaryDisplay(for: $0, config: config) }
+        let baseCfg = Self.baseConfig(excluding: name, file: file, overrides: overrides)
+        let baseBound = cmd.flatMap { CheatSheet.primaryDisplay(for: $0, config: baseCfg) }
+        let hasOverride = overrides.keybindingOverrides?[name] != nil
+        return HStack(spacing: 10) {
             Text(label).font(.system(size: 12)).frame(width: 190, alignment: .leading)
             Button {
                 recording = recording == name ? nil : name
@@ -433,22 +437,68 @@ struct SettingsView: View {
             .overlay {
                 if recording == name {
                     ChordRecorder(onCapture: { chord in
-                        var m = overrides.keybindingOverrides ?? [:]
-                        m[name] = nil
-                        // #211: the chord the file and preset already give this command clears the
-                        // override instead of storing a copy — that is the way back to the file.
-                        var without = overrides
-                        without.keybindingOverrides = m.isEmpty ? nil : m
-                        let base = KeyBindings.table(for: Settings.effective(config: file, overrides: without))
-                        if base[chord] != KeyBindings.command(named: name) { m[name] = KeyBindings.serialize(chord) }
-                        overrides.keybindingOverrides = m.isEmpty ? nil : m
+                        Self.recordBinding(name: name, chord: chord, file: file, overrides: &overrides)
                         recording = nil
                     }, onCancel: { recording = nil })
                     .frame(width: 0, height: 0)
                 }
             }
+            if bound != nil {
+                Button("Clear") {
+                    recording = nil
+                    Self.clearBinding(name: name, file: file, overrides: &overrides)
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+            if hasOverride && bound != baseBound && baseBound != nil {
+                Button("Reset") {
+                    recording = nil
+                    Self.resetBinding(name: name, overrides: &overrides)
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
             Spacer(minLength: 0)
         }
+    }
+
+    static func baseConfig(excluding name: String, file: Config, overrides: SettingsOverrides) -> Config {
+        var without = overrides
+        var m = without.keybindingOverrides ?? [:]
+        m[name] = nil
+        without.keybindingOverrides = m.isEmpty ? nil : m
+        return Settings.effective(config: file, overrides: without)
+    }
+
+    static func recordBinding(name: String, chord: Chord, file: Config, overrides: inout SettingsOverrides) {
+        guard let formatted = KeyBindings.format(chord) else { return }
+        let base = KeyBindings.table(for: baseConfig(excluding: name, file: file, overrides: overrides))
+        var m = overrides.keybindingOverrides ?? [:]
+        // #211: the chord the file and preset already give this command clears the override instead
+        // of storing a copy — that is the way back to the file.
+        if base[chord] == KeyBindings.command(named: name) {
+            m[name] = nil
+        } else {
+            m[name] = formatted
+        }
+        overrides.keybindingOverrides = m.isEmpty ? nil : m
+    }
+
+    static func clearBinding(name: String, file: Config, overrides: inout SettingsOverrides) {
+        let baseCfg = baseConfig(excluding: name, file: file, overrides: overrides)
+        let baseBound = KeyBindings.command(named: name).flatMap { CheatSheet.primaryDisplay(for: $0, config: baseCfg) }
+        var m = overrides.keybindingOverrides ?? [:]
+        m[name] = baseBound == nil ? nil : ""
+        overrides.keybindingOverrides = m.isEmpty ? nil : m
+    }
+
+    static func resetBinding(name: String, overrides: inout SettingsOverrides) {
+        var m = overrides.keybindingOverrides ?? [:]
+        m[name] = nil
+        overrides.keybindingOverrides = m.isEmpty ? nil : m
     }
 
     /// Grouped the way the cheat sheet groups them, so the two surfaces read the same.
@@ -459,6 +509,7 @@ struct SettingsView: View {
         ("switch-app-window", "Switch app window"), ("switch-app-window-reverse", "Switch app window backwards"),
         ("move-window-left", "Move window left"), ("move-window-right", "Move window right"),
         ("move-window-up", "Move window to workspace up"), ("move-window-down", "Move window to workspace down"),
+        ("move-app-up", "Move app to workspace up"), ("move-app-down", "Move app to workspace down"),
         ("focus-screen-prev", "Focus previous screen"), ("focus-screen-next", "Focus next screen"),
         ("move-window-to-screen-prev", "Move window to previous screen"),
         ("move-window-to-screen-next", "Move window to next screen"),
@@ -472,9 +523,15 @@ struct SettingsView: View {
         ("move-workspace-to-screen-right", "Move workspace to screen right"),
         ("move-workspace-to-screen-up", "Move workspace to screen above"),
         ("move-workspace-to-screen-down", "Move workspace to screen below"),
-        ("cycle-layout", "Cycle layout"), ("cycle-layout-reverse", "Cycle layout backwards"), ("toggle-float", "Toggle float"),
+        ("shrink-width", "Shrink width"), ("grow-width", "Grow width"),
+        ("shrink-height", "Shrink height"), ("grow-height", "Grow height"),
+        ("balance", "Balance sizes"),
+        ("cycle-layout", "Cycle layout"), ("cycle-layout-reverse", "Cycle layout backwards"),
+        ("split-columns-more", "More split columns"), ("split-columns-fewer", "Fewer split columns"),
+        ("toggle-float", "Toggle float"),
         ("toggle-pin", "Pin / unpin tab"),
-        ("close-window", "Close window"), ("toggle-shell-ui", "Toggle Zen mode"),
+        ("close-window", "Close window"), ("rescue-windows", "Rescue windows"),
+        ("toggle-shell-ui", "Toggle Zen mode"),
         ("toggle-overview", "Open overview"), ("toggle-spatial-view", "Spatial view"), ("open-settings", "Open settings"),
     ]
 
@@ -568,6 +625,23 @@ struct SettingsView: View {
 
     private var colorBinding: Binding<Color> { hexBinding(\.panelColor, default: file.panelColor, system: .gray) }
 
+    /// Converts `color` to sRGB `#RRGGBB` (or `#RRGGBBAA` when translucent), clamping extended-range
+    /// Display P3 components to `0...1` so out-of-gamut values never overflow two hex digits.
+    static func hexString(for color: Color) -> String? {
+        guard let c = NSColor(color).usingColorSpace(.sRGB) else { return nil }
+        func byte(_ v: CGFloat) -> Int {
+            guard !v.isNaN else { return 0 }
+            let clamped = min(max(v, 0), 1)
+            return Int((clamped * 255).rounded())
+        }
+        var hex = String(format: "#%02X%02X%02X",
+                         byte(c.redComponent), byte(c.greenComponent), byte(c.blueComponent))
+        if byte(c.alphaComponent) < 255 {
+            hex += String(format: "%02X", byte(c.alphaComponent))
+        }
+        return hex
+    }
+
     /// A "system"-or-#RRGGBB setting as a colour well; `system` is what the well shows for "system".
     private func hexBinding(_ key: WritableKeyPath<SettingsOverrides, String?>, default fallback: String,
                             system: Color = .accentColor) -> Binding<Color> {
@@ -579,10 +653,7 @@ struct SettingsView: View {
             set: { new in
                 // The well's opacity slider is the panel's opacity: written as #RRGGBBAA. It used
                 // to be dropped here, so that slider did nothing.
-                guard let c = NSColor(new).usingColorSpace(.sRGB) else { return }
-                func byte(_ v: CGFloat) -> Int { Int((v * 255).rounded()) }
-                var hex = String(format: "#%02X%02X%02X", byte(c.redComponent), byte(c.greenComponent), byte(c.blueComponent))
-                if byte(c.alphaComponent) < 255 { hex += String(format: "%02X", byte(c.alphaComponent)) }
+                guard let hex = Self.hexString(for: new) else { return }
                 overrides[keyPath: key] = HexColor.normalize(fallback) == hex ? nil : hex
             })
     }

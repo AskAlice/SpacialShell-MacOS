@@ -49,7 +49,7 @@ public final class TrackpadGestures {
     private var enabled = false
     private var tapPort: CFMachPort?
     private var source: CFRunLoopSource?
-    private var observers: [any NSObjectProtocol] = []
+    private var observers: [(center: NotificationCenter, token: any NSObjectProtocol)] = []
     private var lastFingers = 0
     /// #162: the pending lift check while a drag is open (`expire`).
     private var liftCheck: DispatchWorkItem?
@@ -107,25 +107,29 @@ public final class TrackpadGestures {
         self.source = source
 
         let workspace = NSWorkspace.shared.notificationCenter
+        let distributed = DistributedNotificationCenter.default()
         observers = [
-            workspace.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            (workspace, workspace.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 guard app?.bundleIdentifier == Self.systemSettingsBundleID else { return }
                 MainActor.assumeIsolated { self?.checkSystemGestures() }
-            },
-            // Sleep can disable a tap; a disabled listen-only tap is otherwise silent forever.
-            workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            }),
+            // Sleep or screen lock can disable a tap; a disabled listen-only tap is otherwise silent forever.
+            (workspace, workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.reenable() }
-            },
-            workspace.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            }),
+            (workspace, workspace.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.reenable() }
-            },
+            }),
+            (distributed, distributed.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reenable() }
+            }),
         ]
         Self.log.info("trackpad swipes on: navigation \(self.bindings.navigationFingers) fingers, invert=\(self.bindings.invert), layout \(self.bindings.layoutFingers.map { "\($0) fingers" } ?? "off", privacy: .public)")
     }
 
     private func uninstall() {
-        observers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        for (center, token) in observers { center.removeObserver(token) }
         observers = []
         if let tapPort {
             CGEvent.tapEnable(tap: tapPort, enable: false)

@@ -9,21 +9,38 @@ public struct Chord: Hashable, Sendable {
 }
 
 public enum KeyCodes {
-    /// kVK_ANSI_* virtual key codes (US layout positions).
-    public static let byName: [String: UInt16] = [
-        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15,
-        "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "equal": 24, "9": 25, "7": 26, "minus": 27, "8": 28,
-        "0": 29, "rightSquareBracket": 30, "o": 31, "u": 32, "leftSquareBracket": 33, "i": 34, "p": 35, "enter": 36, "l": 37,
-        "j": 38, "quote": 39, "k": 40, "semicolon": 41, "backslash": 42, "comma": 43, "slash": 44, "n": 45, "m": 46, "period": 47,
-        "tab": 48, "space": 49, "backtick": 50, "backspace": 51, "esc": 53,
-        "left": 123, "right": 124, "down": 125, "up": 126,
+    /// Canonical virtual key codes (`kVK_*`, US layout positions). Unique values so `nameByCode`
+    /// has a deterministic 1-to-1 reverse mapping.
+    private static let canonical: [(String, UInt16)] = [
+        ("a", 0), ("s", 1), ("d", 2), ("f", 3), ("h", 4), ("g", 5), ("z", 6), ("x", 7), ("c", 8), ("v", 9),
+        ("b", 11), ("q", 12), ("w", 13), ("e", 14), ("r", 15), ("y", 16), ("t", 17),
+        ("1", 18), ("2", 19), ("3", 20), ("4", 21), ("6", 22), ("5", 23), ("equal", 24), ("9", 25),
+        ("7", 26), ("minus", 27), ("8", 28), ("0", 29), ("rightSquareBracket", 30), ("o", 31), ("u", 32),
+        ("leftSquareBracket", 33), ("i", 34), ("p", 35), ("enter", 36), ("l", 37), ("j", 38), ("quote", 39),
+        ("k", 40), ("semicolon", 41), ("backslash", 42), ("comma", 43), ("slash", 44), ("n", 45), ("m", 46),
+        ("period", 47), ("tab", 48), ("space", 49), ("backtick", 50), ("backspace", 51), ("esc", 53),
+        ("left", 123), ("right", 124), ("down", 125), ("up", 126),
         // #118: what Fn+←/→/↑/↓ arrive as — IOHIDKeyboardFilter remaps them below the tap, with the
-        // Fn flag set (docs/platform-notes.md check 2).
-        "home": 115, "end": 119, "pageUp": 116, "pageDown": 121,
+        // Fn flag set (docs/platform-notes.md check 2). Also standard navigation keys.
+        ("help", 114), ("home", 115), ("pageUp", 116), ("forwardDelete", 117), ("end", 119), ("pageDown", 121),
+        // Function keys F1–F20 (kVK_F1…kVK_F20).
+        ("f1", 122), ("f2", 120), ("f3", 99), ("f4", 118), ("f5", 96), ("f6", 97), ("f7", 98), ("f8", 100),
+        ("f9", 101), ("f10", 109), ("f11", 103), ("f12", 111), ("f13", 105), ("f14", 107), ("f15", 113),
+        ("f16", 106), ("f17", 64), ("f18", 79), ("f19", 80), ("f20", 90),
     ]
+    /// Accepted alternate spellings (`insert` = `help` `114`, lowercase navigation aliases).
+    private static let aliases: [String: UInt16] = [
+        "insert": 114,
+        "forwarddelete": 117,
+        "pageup": 116,
+        "pagedown": 121,
+    ]
+    /// kVK_ANSI_* and navigation/function virtual key codes (US layout positions).
+    public static let byName: [String: UInt16] = Dictionary(uniqueKeysWithValues: canonical)
+        .merging(aliases) { canonicalValue, _ in canonicalValue }
     /// #118: an arrow → the key Fn turns it into.
     static let fnArrow: [UInt16: UInt16] = [123: 115, 124: 119, 126: 116, 125: 121]
-    public static let nameByCode: [UInt16: String] = Dictionary(uniqueKeysWithValues: byName.map { ($0.value, $0.key) })
+    public static let nameByCode: [UInt16: String] = Dictionary(uniqueKeysWithValues: canonical.map { ($0.1, $0.0) })
 }
 
 public enum KeyBindings {
@@ -84,7 +101,8 @@ public enum KeyBindings {
     public static func parse(_ s: String) -> Chord? {
         var parts = s.lowercased().split(separator: "-").map(String.init)
         guard let keyName = parts.popLast() else { return nil }
-        let keyLookup = KeyCodes.byName.first { $0.key.lowercased() == keyName }?.value
+        let keyLookup = KeyCodes.byName[keyName]
+            ?? KeyCodes.byName.keys.sorted().first { $0.lowercased() == keyName }.flatMap { KeyCodes.byName[$0] }
         guard let keyCode = keyLookup else { return nil }
         var c = Chord(keyCode: keyCode, fn: false, control: false, option: false, shift: false, command: false)
         for m in parts {
@@ -162,31 +180,37 @@ public enum KeyBindings {
         // chord, which is a second way into the same command and would otherwise survive.
         // An override that names an unknown command, or a chord that will not parse, is dropped
         // here rather than later: it must not take the default away and leave nothing behind.
-        let rebound = Set(config.keybindingOverrides.compactMap { name, chord in
-            command(named: name) != nil && parse(chord) != nil ? name : nil
-        })
+        let rebound = config.keybindingOverrides.compactMap { name, chord in
+            command(named: name) != nil && (chord.isEmpty || parse(chord) != nil) ? name : nil
+        }.sorted()
+        let reboundSet = Set(rebound)
 
-        for (k, name) in core + (config.keybindingPreset == .fn ? fnOnly : []) where !rebound.contains(name) {
+        for (k, name) in core + (config.keybindingPreset == .fn ? fnOnly : []) where !reboundSet.contains(name) {
             if let ch = parse(prefix + k), let cmd = command(named: name) { t[ch] = cmd }
         }
         let resizePrefix = config.keybindingPreset == .fn ? "fn-ctrl-" : "ctrl-alt-cmd-"
-        for (k, name) in resize where !rebound.contains(name) {
+        for (k, name) in resize where !reboundSet.contains(name) {
             if let ch = parse(resizePrefix + k), let cmd = commandNames[name] { t[ch] = cmd }
         }
-        for (k, name) in arrows + everyPreset where !rebound.contains(name) {
+        for (k, name) in arrows + everyPreset where !reboundSet.contains(name) {
             if let ch = parse(k), let cmd = command(named: name) { t[ch] = cmd }
         }
         for name in rebound {
-            if let ch = parse(config.keybindingOverrides[name]!), let cmd = command(named: name) { t[ch] = cmd }
+            if let raw = config.keybindingOverrides[name], !raw.isEmpty,
+               let ch = parse(raw), let cmd = command(named: name) {
+                t[ch] = cmd
+            }
         }
         // Hand-written `keybindings` last: the file is the user's, and it wins over everything.
-        for (k, name) in config.keybindings { if let ch = parse(k), let cmd = command(named: name) { t[ch] = cmd } }
+        for (k, name) in config.keybindings.sorted(by: { $0.key < $1.key }) {
+            if let ch = parse(k), let cmd = command(named: name) { t[ch] = cmd }
+        }
         return t
     }
 
     public static func name(of command: Command) -> String? {
         if case .setLayout(let id) = command { return setLayoutPrefix + id.rawValue }
-        return commandNames.first { $0.value == command }?.key
+        return commandNames.keys.sorted().first { commandNames[$0] == command }
     }
 
     public static func serialize(_ c: Chord) -> String {
@@ -198,6 +222,14 @@ public enum KeyBindings {
         if c.command { p.append("cmd") }
         p.append(KeyCodes.nameByCode[c.keyCode] ?? "\(c.keyCode)")
         return p.joined(separator: "-")
+    }
+
+    /// Formats `c` only when its key code is mapped in `KeyCodes` and round-trips through `parse`,
+    /// returning `nil` instead of an unparseable `"fn-179"` or `"cmd-999"`.
+    public static func format(_ c: Chord) -> String? {
+        guard KeyCodes.nameByCode[c.keyCode] != nil else { return nil }
+        let formatted = serialize(c)
+        return parse(formatted) != nil ? formatted : nil
     }
 
     public static func display(_ c: Chord) -> String {
@@ -217,6 +249,8 @@ public enum KeyBindings {
         case "esc": "Esc"
         case "tab": "⇥"
         case "backspace": "⌫"
+        case "forwardDelete": "⌦"
+        case "help": "Help"
         case "left": "←"
         case "right": "→"
         case "up": "↑"

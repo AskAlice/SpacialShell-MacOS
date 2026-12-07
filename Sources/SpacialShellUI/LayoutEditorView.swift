@@ -52,6 +52,25 @@ struct LayoutEditorView: View {
         }
     }
 
+    var deleteTargetLabel: String {
+        Self.deleteDisplayName(mode: mode, editedName: editor.name, editedID: editor.id)
+    }
+
+    static func deleteDisplayName(mode: Mode, editedName: String, editedID: String) -> String {
+        switch mode {
+        case .edit(let initial):
+            let trimmed = editedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            let currentID = editedID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !currentID.isEmpty { return currentID }
+            let fallbackID = initial.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            return fallbackID.isEmpty ? "layout" : fallbackID
+        case .readOnly(let def, _):
+            let trimmed = def.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? def.id.rawValue : trimmed
+        }
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             sidebar.frame(width: 190).padding(12)
@@ -64,7 +83,7 @@ struct LayoutEditorView: View {
         }
         .frame(width: Self.size.width, height: Self.size.height)
         .background(Color(nsColor: .windowBackgroundColor))
-        .confirmationDialog("Delete \u{201C}\(editor.name)\u{201D}?", isPresented: $confirmingDelete) {
+        .confirmationDialog("Delete \u{201C}\(deleteTargetLabel)\u{201D}?", isPresented: $confirmingDelete) {
             Button("Delete", role: .destructive, action: onRemove)
         } message: {
             if case .delete(let warning) = removal { Text(warning) }

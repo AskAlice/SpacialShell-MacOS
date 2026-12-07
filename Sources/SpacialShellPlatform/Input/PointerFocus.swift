@@ -37,7 +37,7 @@ public final class PointerFocus {
     private var timer: Timer?
     private var tapPort: CFMachPort?
     private var source: CFRunLoopSource?
-    private var observers: [any NSObjectProtocol] = []
+    private var observers: [(center: NotificationCenter, token: any NSObjectProtocol)] = []
 
     public init(onFocus: @escaping @Sendable (WindowRef) -> Void) {
         self.onFocus = onFocus
@@ -84,18 +84,25 @@ public final class PointerFocus {
         CGEvent.tapEnable(tap: port, enable: true)
         tapPort = port
         self.source = source
-        // Sleep can disable a tap; a disabled listen-only tap is otherwise silent forever.
+        // Sleep or screen lock can disable a tap; a disabled listen-only tap is otherwise silent forever.
         let workspace = NSWorkspace.shared.notificationCenter
-        observers = [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification].map { name in
-            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        let distributed = DistributedNotificationCenter.default()
+        observers = [
+            (workspace, workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.reenable() }
-            }
-        }
+            }),
+            (workspace, workspace.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reenable() }
+            }),
+            (distributed, distributed.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reenable() }
+            }),
+        ]
         Self.log.info("focus-follows-mouse on: \(Int(self.dwell.delay * 1000)) ms dwell")
     }
 
     private func uninstall() {
-        observers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        for (center, token) in observers { center.removeObserver(token) }
         observers = []
         if let tapPort {
             CGEvent.tapEnable(tap: tapPort, enable: false)
