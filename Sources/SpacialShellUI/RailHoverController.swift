@@ -68,6 +68,12 @@ final class RailHoverController {
     private var outsideSince: ContinuousClock.Instant?
     /// Re-checks once the grace is up, since a pointer at rest outside sends no more events.
     private var pointerCheck: Task<Void, Never>?
+    /// #227: true from when a preview drag begins until the drag ends and the card hides.
+    private(set) var isDraggingPreview = false
+    private var dragEndMonitors: [Any] = []
+    private var dragEndTimer: Timer?
+    private let isMousePressed: () -> Bool
+    private let dragPollInterval: TimeInterval
     private static let log = Logger(subsystem: "sh.emu.SpacialShell", category: "hover")
 
     /// Long enough that sweeping the rail to reach the tile you want does not fire a capture per
@@ -96,7 +102,9 @@ final class RailHoverController {
          screenRecordingGranted: @escaping () -> Bool = { ScreenRecordingAccess.isGranted },
          capture: @escaping @Sendable ([SpacialShellProtocol.WindowRef]) async -> [WindowID: CGImage] = {
              await WindowPreviewCapture.images(for: $0, longSide: WindowThumbnails.longSide)
-         }) {
+         },
+         isMousePressed: @escaping () -> Bool = { NSEvent.pressedMouseButtons != 0 },
+         dragPollInterval: TimeInterval = 0.05) {
         self.send = send
         self.peekDwell = peekDwell
         self.pointer = pointer
@@ -107,6 +115,8 @@ final class RailHoverController {
         self.thumbs = thumbs
         self.screenRecordingGranted = screenRecordingGranted
         self.capture = capture
+        self.isMousePressed = isMousePressed
+        self.dragPollInterval = dragPollInterval
         host = CardHost(rootView: RailHoverCard(title: "", subtitle: nil,
                                                      content: .message(""), onGrantAccess: {}))
         window.contentView = host
@@ -118,6 +128,7 @@ final class RailHoverController {
     /// `tile` and `bounds` are screen coordinates (bottom-left origin, like `NSScreen`).
     func show(item: WorkspaceRailItem, tile: CGRect, railSide: RailSide, bounds: CGRect,
               metaFor: @escaping (Int32) -> AppMeta) {
+        guard !isDraggingPreview else { return }
         hideTask?.cancel(); hideTask = nil
         guard shown != item.id else { return }
         captureTask?.cancel(); captureTask = nil
@@ -164,7 +175,8 @@ final class RailHoverController {
             let images = await capture(stale)
             // Kept even if the hover has moved on: the next hover over this workspace is instant.
             await thumbs.add(Array(images), taken: taken)
-            guard !Task.isCancelled, let self, self.shown == workspaceID, self.captureGeneration == gen else { return }
+            guard !Task.isCancelled, let self, !self.isDraggingPreview,
+                  self.shown == workspaceID, self.captureGeneration == gen else { return }
             self.captureTask = nil
             // Merge captured pictures into the *current* live items so a window closed while the
             // capture was in flight is never resurrected on the card.
@@ -182,6 +194,7 @@ final class RailHoverController {
     /// app's name at once and swap in the window title when AX answers, like a preview landing.
     func showTray(_ refs: [SpacialShellProtocol.WindowRef], tile: CGRect, railSide: RailSide, bounds: CGRect,
                   metaFor: (Int32) -> AppMeta) {
+        guard !isDraggingPreview else { return }
         hideTask?.cancel(); hideTask = nil
         guard shown != Self.trayID else { return }
         captureTask?.cancel(); captureTask = nil
@@ -216,6 +229,7 @@ final class RailHoverController {
     /// capture, so it is drawn at once.
     static let problemsID = UUID()
     func showProblems(_ problems: [Problem], tile: CGRect, railSide: RailSide, bounds: CGRect) {
+        guard !isDraggingPreview else { return }
         hideTask?.cancel(); hideTask = nil
         guard shown != Self.problemsID else { return }
         captureTask?.cancel(); captureTask = nil
@@ -233,11 +247,12 @@ final class RailHoverController {
     /// itself — without which the "Open Screen Recording settings…" button could never be
     /// reached. A late exit for a tile the card has already moved on from is ignored.
     func hide(_ item: UUID) {
-        guard shown == item else { return }
+        guard shown == item, !isDraggingPreview else { return }
         hideAfterGrace("left the tile")
     }
 
     private func hideAfterGrace(_ reason: String) {
+        guard !isDraggingPreview else { return }
         // Keep `captureTask` running across the grace window: leaving the tile to cross onto the
         // card calls `hideAfterGrace`, then cancels `hideTask` on arrival; cancelling the capture
         // here would leave the card open with blank thumbnails. `hideNow` cancels when hiding.
@@ -245,7 +260,7 @@ final class RailHoverController {
         let grace = hideGrace
         hideTask = Task { [weak self] in
             try? await Task.sleep(for: grace)
-            guard !Task.isCancelled, let self, !self.pointerOnCard else { return }
+            guard !Task.isCancelled, let self, !self.isDraggingPreview, !self.pointerOnCard else { return }
             self.hideNow(reason)
         }
     }
@@ -258,12 +273,16 @@ final class RailHoverController {
         hideTask?.cancel(); hideTask = nil
         endPeek()
         stopWatchingPointer()
+        stopWatchingPreviewDragEnd()
+        isDraggingPreview = false
         shown = nil
         shownIndex = nil
         anchor = nil
         shownWindows = []
         meta = nil
         window.orderOut(nil)
+        window.alphaValue = 1
+        window.ignoresMouseEvents = false
         // Let go of the card's images; the thumbnails themselves stay in `WindowThumbnails`.
         render(title: "", subtitle: nil, content: .message(""))
     }
@@ -289,7 +308,7 @@ final class RailHoverController {
     /// exit, so a card about a workspace that has gone, or moved to another row, would be left
     /// beside a tile that is no longer it; and one about a tray that has emptied, beside nothing.
     func railChanged(_ state: ScreenShellState) {
-        guard let shown else { return }
+        guard let shown, !isDraggingPreview else { return }
         switch shown {
         case Self.problemsID:
             return   // `ShellController.update(problems:)` owns this one
@@ -337,6 +356,10 @@ final class RailHoverController {
     /// On screen, and watching the pointer until it is hidden again.
     private func appear(_ what: String) {
         Self.log.debug("hover card show \(self.shown?.uuidString ?? "-", privacy: .public) \(what, privacy: .public)")
+        stopWatchingPreviewDragEnd()
+        isDraggingPreview = false
+        window.alphaValue = 1
+        window.ignoresMouseEvents = false
         present(window)
         guard pointerMonitors.isEmpty else { return }
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
@@ -358,7 +381,7 @@ final class RailHoverController {
     /// The pointer moved (or the grace ran out). Hides the card once the pointer has been off both
     /// the rail and the card for the hide grace, whatever exits SwiftUI did or did not deliver.
     func checkPointer() {
-        guard shown != nil else { return }
+        guard shown != nil, !isDraggingPreview else { return }
         let p = pointer()
         if pointerOnCard || railFrame()?.contains(p) == true {
             outsideSince = nil
@@ -400,6 +423,7 @@ final class RailHoverController {
     /// another preview is entered first — then that one's peek replaces it directly. A late exit
     /// from a preview the pointer has already left for another is ignored.
     func previewHovered(_ ref: SpacialShellProtocol.WindowRef, inside: Bool) {
+        guard !isDraggingPreview else { return }
         if inside {
             highlighted = ref
         } else {
@@ -411,6 +435,7 @@ final class RailHoverController {
     }
 
     private func schedulePeek(_ ref: SpacialShellProtocol.WindowRef?) {
+        guard !isDraggingPreview else { return }
         peekTask?.cancel(); peekTask = nil
         // Nothing to end. A preview is always asked for again, even the one peeked: a hotkey may
         // have ended that peek in the model since.
@@ -440,6 +465,49 @@ final class RailHoverController {
         if peeking != nil { peeking = nil; send(.peek(nil)) }
     }
 
+    /// #227: a preview drag started. Ends any active peek and lets the card vanish visually and
+    /// stop intercepting drops without calling `orderOut` or destroying `host.rootView` mid-start.
+    func previewDragBegan(_ ref: SpacialShellProtocol.WindowRef) {
+        Self.log.notice("hover card drag began \(ref.id, privacy: .public)")
+        endPeek()
+        hideTask?.cancel(); hideTask = nil
+        captureTask?.cancel(); captureTask = nil
+        captureGeneration &+= 1
+        pointerCheck?.cancel(); pointerCheck = nil
+        outsideSince = nil
+        isDraggingPreview = true
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        watchPreviewDragEnd()
+    }
+
+    private func watchPreviewDragEnd() {
+        stopWatchingPreviewDragEnd()
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp, handler: { [weak self] _ in
+            Task { @MainActor [weak self] in self?.checkPreviewDragEnded() }
+        }) { dragEndMonitors.append(m) }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp, handler: { [weak self] event in
+            Task { @MainActor [weak self] in self?.checkPreviewDragEnded() }
+            return event
+        }) { dragEndMonitors.append(m) }
+        let timer = Timer(timeInterval: dragPollInterval, repeats: true) { [weak self] t in
+            guard let self else { t.invalidate(); return }
+            MainActor.assumeIsolated { self.checkPreviewDragEnded() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        dragEndTimer = timer
+    }
+
+    private func stopWatchingPreviewDragEnd() {
+        dragEndMonitors.forEach(NSEvent.removeMonitor); dragEndMonitors = []
+        dragEndTimer?.invalidate(); dragEndTimer = nil
+    }
+
+    private func checkPreviewDragEnded() {
+        guard isDraggingPreview, !isMousePressed() else { return }
+        hideNow("preview drag ended")
+    }
+
     /// Waits out the pending peek dwell, for tests.
     func peekSettled() async { await peekTask?.value }
 
@@ -458,6 +526,11 @@ final class RailHoverController {
     /// The workspace the card is about, for tests; nil when hidden.
     var shownWorkspace: UUID? { shown }
 
+    /// Card window visibility and hit-testing state, for tests.
+    var cardWindowState: (alphaValue: CGFloat, ignoresMouseEvents: Bool) {
+        (window.alphaValue, window.ignoresMouseEvents)
+    }
+
     // MARK: - drawing
 
     private func render(title: String, subtitle: String?, content: RailHoverCard.Content) {
@@ -470,7 +543,7 @@ final class RailHoverController {
             title: drawn.title, subtitle: drawn.subtitle, content: drawn.content,
             onGrantAccess: { ScreenRecordingAccess.request() },
             onHoverCard: { [weak self] inside in
-                guard let self else { return }
+                guard let self, !self.isDraggingPreview else { return }
                 if inside { self.hideTask?.cancel(); self.hideTask = nil } else { self.hideAfterGrace("left the card") }
             },
             onSelect: { [weak self] in self?.select($0) },
@@ -482,6 +555,7 @@ final class RailHoverController {
                 menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
             },
             onPreviewClose: { [weak self] ref in self?.send(.closeWindowRef(ref)) },
+            onPreviewDragBegan: { [weak self] ref in self?.previewDragBegan(ref) },
             onProblemAction: { [weak self] command in
                 self?.send(command)
                 self?.hideNow("clicked")   // the dialog it opens is where the user's attention goes

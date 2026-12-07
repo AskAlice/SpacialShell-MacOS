@@ -338,4 +338,225 @@ import SpacialShellProtocol
         slot = WorkspacePanelView.updatedDropSlot(slot, target: .endOfRow, isTargeted: false)
         #expect(slot == nil)
     }
+
+    // MARK: - #227: RailHoverController preview drag lifecycle
+
+    private final class DragStage {
+        var pointer = CGPoint(x: 24, y: 716)
+        var clock = ContinuousClock.now
+        var pressed = true
+        var presented = 0
+    }
+
+    @Test func previewDragBeganEndsPeekCancelsCaptureAndHidesCardWithoutOrderOut() async {
+        let w1 = WindowRef(id: 401, pid: 1)
+        let w2 = WindowRef(id: 402, pid: 2)
+        let ws1 = WorkspaceRailItem(
+            id: UUID(), index: 0, name: "Code", symbol: "terminal",
+            windowCount: 2, windows: [w1, w2], isActive: true, isPinned: false, isTrailingEmpty: false)
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        let (releaseStream, releaseCont) = AsyncStream<Void>.makeStream()
+        let sent = Sent()
+        let stage = DragStage()
+
+        let hover = RailHoverController(
+            send: { sent.commands.append($0) },
+            peekDwell: .milliseconds(15),
+            pointer: { stage.pointer },
+            now: { stage.clock },
+            present: { _ in stage.presented += 1 },
+            hoverDelay: .milliseconds(5),
+            thumbs: WindowThumbnails(),
+            screenRecordingGranted: { true },
+            capture: { refs in
+                enteredCont.yield()
+                for await _ in releaseStream { break }
+                let img = Self.sampleCGImage()
+                return Dictionary(uniqueKeysWithValues: refs.map { ($0.id, img) })
+            },
+            isMousePressed: { stage.pressed },
+            dragPollInterval: 0.01)
+
+        hover.show(
+            item: ws1, tile: CGRect(x: 8, y: 700, width: 32, height: 32), railSide: .left,
+            bounds: CGRect(x: 0, y: 0, width: 1440, height: 900), metaFor: meta)
+        for await _ in enteredStream { break }
+
+        hover.previewHovered(w2, inside: true)
+        await hover.peekSettled()
+        #expect(hover.peekState.highlighted == w2 && hover.peekState.peeking == w2)
+        #expect(sent.commands == [.peek(w2)])
+
+        hover.previewDragBegan(w1)
+
+        #expect(hover.isDraggingPreview)
+        #expect(hover.shownWorkspace == ws1.id, "must not call hideNow/clear shownWorkspace mid-start")
+        #expect(hover.peekState.highlighted == nil && hover.peekState.peeking == nil)
+        #expect(sent.commands == [.peek(w2), .peek(nil)])
+        #expect(hover.cardWindowState.alphaValue == 0)
+        #expect(hover.cardWindowState.ignoresMouseEvents)
+
+        releaseCont.yield()
+        releaseCont.finish()
+        await hover.captureSettled()
+        #expect(hover.isDraggingPreview)
+        #expect(hover.shownWorkspace == ws1.id)
+        #expect(hover.cardWindowState.alphaValue == 0)
+        #expect(hover.cardWindowState.ignoresMouseEvents)
+
+        hover.hideNow("test cleanup")
+    }
+
+    @Test func whileDraggingPreviewHoverShowHidePointerAndRailChangesAreSuppressed() async {
+        let w1 = WindowRef(id: 501, pid: 1)
+        let w2 = WindowRef(id: 502, pid: 2)
+        let ws1 = WorkspaceRailItem(
+            id: UUID(), index: 0, name: "Code", symbol: "terminal",
+            windowCount: 2, windows: [w1, w2], isActive: true, isPinned: false, isTrailingEmpty: false)
+        let ws2 = WorkspaceRailItem(
+            id: UUID(), index: 1, name: "Web", symbol: "globe",
+            windowCount: 1, windows: [WindowRef(id: 503, pid: 3)],
+            isActive: false, isPinned: false, isTrailingEmpty: false)
+        let sent = Sent()
+        let stage = DragStage()
+        let tile = CGRect(x: 8, y: 700, width: 32, height: 32)
+        let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let hover = RailHoverController(
+            send: { sent.commands.append($0) },
+            peekDwell: .milliseconds(15),
+            pointer: { stage.pointer },
+            now: { stage.clock },
+            present: { _ in stage.presented += 1 },
+            hideGrace: .milliseconds(20),
+            thumbs: WindowThumbnails(),
+            screenRecordingGranted: { true },
+            capture: { _ in [:] },
+            isMousePressed: { stage.pressed },
+            dragPollInterval: 0.01)
+        hover.railFrame = { CGRect(x: 0, y: 0, width: 48, height: 900) }
+        hover.show(item: ws1, tile: tile, railSide: .left, bounds: bounds, metaFor: meta)
+
+        hover.previewDragBegan(w1)
+
+        // Hovering previews while dragging must not highlight or schedule/send peeks.
+        hover.previewHovered(w2, inside: true)
+        await hover.peekSettled()
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(hover.peekState.highlighted == nil && hover.peekState.peeking == nil)
+        #expect(sent.commands.isEmpty)
+
+        // Show/tray/problems/hide/pointer/railChanged must not unhide, replace, or dismiss mid-drag.
+        hover.show(item: ws2, tile: tile, railSide: .left, bounds: bounds, metaFor: meta)
+        hover.showTray([w2], tile: tile, railSide: .left, bounds: bounds, metaFor: meta)
+        hover.showProblems([.screenRecordingMissing], tile: tile, railSide: .left, bounds: bounds)
+        hover.hide(ws1.id)
+        await hover.hideSettled()
+
+        stage.pointer = CGPoint(x: 900, y: 100)
+        hover.checkPointer()
+        stage.clock += .seconds(1)
+        hover.checkPointer()
+
+        hover.railChanged(ScreenShellState(
+            display: "D1", isFocusedScreen: true, rail: [ws2], tabs: [],
+            layout: .split, layouts: .builtins))
+
+        #expect(hover.isDraggingPreview)
+        #expect(hover.shownWorkspace == ws1.id)
+        #expect(hover.cardWindowState.alphaValue == 0)
+        #expect(hover.cardWindowState.ignoresMouseEvents)
+        #expect(stage.presented == 1)
+
+        hover.hideNow("test cleanup")
+    }
+
+    @Test func previewDragCompletionRestoresWindowStateAndAllowsNextShow() {
+        let w1 = WindowRef(id: 601, pid: 1)
+        let ws1 = WorkspaceRailItem(
+            id: UUID(), index: 0, name: "Code", symbol: "terminal",
+            windowCount: 1, windows: [w1], isActive: true, isPinned: false, isTrailingEmpty: false)
+        let ws2 = WorkspaceRailItem(
+            id: UUID(), index: 1, name: "Web", symbol: "globe",
+            windowCount: 1, windows: [WindowRef(id: 602, pid: 2)],
+            isActive: false, isPinned: false, isTrailingEmpty: false)
+        let stage = DragStage()
+        let tile = CGRect(x: 8, y: 700, width: 32, height: 32)
+        let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let hover = RailHoverController(
+            send: { _ in },
+            pointer: { stage.pointer },
+            now: { stage.clock },
+            present: { _ in stage.presented += 1 },
+            thumbs: WindowThumbnails(),
+            screenRecordingGranted: { true },
+            capture: { _ in [:] },
+            isMousePressed: { stage.pressed },
+            dragPollInterval: 0.01)
+
+        hover.show(item: ws1, tile: tile, railSide: .left, bounds: bounds, metaFor: meta)
+        hover.previewDragBegan(w1)
+        #expect(hover.isDraggingPreview)
+        #expect(hover.cardWindowState.alphaValue == 0)
+        #expect(hover.cardWindowState.ignoresMouseEvents)
+
+        stage.pressed = false
+        let deadline = Date().addingTimeInterval(0.5)
+        while hover.shownWorkspace != nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+
+        #expect(hover.shownWorkspace == nil)
+        #expect(!hover.isDraggingPreview)
+        #expect(hover.cardWindowState.alphaValue == 1)
+        #expect(!hover.cardWindowState.ignoresMouseEvents)
+
+        hover.show(item: ws2, tile: tile, railSide: .left, bounds: bounds, metaFor: meta)
+        #expect(hover.shownWorkspace == ws2.id)
+        #expect(!hover.isDraggingPreview)
+        #expect(hover.cardWindowState.alphaValue == 1)
+        #expect(!hover.cardWindowState.ignoresMouseEvents)
+        #expect(stage.presented == 2)
+
+        hover.hideNow("test cleanup")
+    }
+
+    @Test func previewDragBeganCancelsPendingPeekAndHideNowResetsState() async {
+        let w1 = WindowRef(id: 701, pid: 1)
+        let ws1 = WorkspaceRailItem(
+            id: UUID(), index: 0, name: "Code", symbol: "terminal",
+            windowCount: 1, windows: [w1], isActive: true, isPinned: false, isTrailingEmpty: false)
+        let sent = Sent()
+        let stage = DragStage()
+
+        let hover = RailHoverController(
+            send: { sent.commands.append($0) },
+            peekDwell: .milliseconds(30),
+            present: { _ in },
+            thumbs: WindowThumbnails(),
+            screenRecordingGranted: { true },
+            capture: { _ in [:] },
+            isMousePressed: { stage.pressed },
+            dragPollInterval: 1.0)
+
+        hover.show(
+            item: ws1, tile: CGRect(x: 8, y: 700, width: 32, height: 32), railSide: .left,
+            bounds: CGRect(x: 0, y: 0, width: 1440, height: 900), metaFor: meta)
+        hover.previewHovered(w1, inside: true)
+        #expect(hover.peekState.highlighted == w1)
+        #expect(sent.commands.isEmpty)
+
+        hover.previewDragBegan(w1)
+        #expect(hover.peekState.highlighted == nil && hover.peekState.peeking == nil)
+        try? await Task.sleep(for: .milliseconds(60))
+        await hover.peekSettled()
+        #expect(sent.commands.isEmpty, "pending peek task must be cancelled without firing")
+
+        hover.hideNow("cancelled")
+        #expect(!hover.isDraggingPreview)
+        #expect(hover.shownWorkspace == nil)
+        #expect(hover.cardWindowState.alphaValue == 1)
+        #expect(!hover.cardWindowState.ignoresMouseEvents)
+    }
 }

@@ -248,6 +248,7 @@ public final class ShellController: NSObject {
     private func hoverChanged(_ item: WorkspaceRailItem, inside: Bool, tile: CGRect,
                               display: DisplayID, screen: NSScreen) {
         guard inside else { hover.hide(item.id); return }
+        guard !hover.isDraggingPreview else { return }
         guard let inScreen = toScreen(tile, display: display, screen: screen) else { return }
         hoverDisplay = display
         hover.show(item: item, tile: inScreen, railSide: config.railSide,
@@ -258,6 +259,7 @@ public final class ShellController: NSObject {
     private func trayHoverChanged(_ state: ScreenShellState, inside: Bool, tile: CGRect,
                                   display: DisplayID, screen: NSScreen) {
         guard inside else { hover.hide(RailHoverController.trayID); return }
+        guard !hover.isDraggingPreview else { return }
         guard let inScreen = toScreen(tile, display: display, screen: screen) else { return }
         hoverDisplay = display
         hover.showTray(state.tray, tile: inScreen, railSide: config.railSide,
@@ -267,6 +269,7 @@ public final class ShellController: NSObject {
     /// #109: the cog's problem list shares the hover card too.
     private func problemsHoverChanged(inside: Bool, tile: CGRect, display: DisplayID, screen: NSScreen) {
         guard inside, !problems.isEmpty else { hover.hide(RailHoverController.problemsID); return }
+        guard !hover.isDraggingPreview else { return }
         guard let inScreen = toScreen(tile, display: display, screen: screen) else { return }
         hoverDisplay = display
         hover.showProblems(problems, tile: inScreen, railSide: config.railSide, bounds: screen.visibleFrame)
@@ -341,7 +344,7 @@ public final class ShellController: NSObject {
             // ponytail: any held button pins, not only a drag begun on the rail — so a drag
             // elsewhere during the hide delay keeps it until release. Track the drag's origin if
             // that ever reads as sticky.
-            let pinned = pressed || (hoverDisplay == id && hover.shownWorkspace != nil)
+            let pinned = pressed || (hoverDisplay == id && hover.shownWorkspace != nil && !hover.isDraggingPreview)
             machine.step(inZone: edge.zone.contains(pointer), overRail: edge.home.contains(pointer),
                          pinned: pinned, now: now)
             autohide[id] = machine

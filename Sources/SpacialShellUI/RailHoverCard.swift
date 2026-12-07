@@ -45,6 +45,9 @@ struct RailHoverCard: View {
     /// #201: a preview was right-clicked (its window menu) or middle-clicked (close it, as a tab).
     var onPreviewMenu: (SpacialShellProtocol.WindowRef) -> Void = { _ in }
     var onPreviewClose: (SpacialShellProtocol.WindowRef) -> Void = { _ in }
+    /// #227: a preview drag started — the controller ends any peek and gets the card out of the
+    /// way while the drag session runs.
+    var onPreviewDragBegan: (SpacialShellProtocol.WindowRef) -> Void = { _ in }
     /// #192: a problem's button was clicked (`Problem.action`).
     var onProblemAction: (Command) -> Void = { _ in }
 
@@ -175,6 +178,9 @@ struct RailHoverCard: View {
             RailClickCatcher(onRight: { onPreviewMenu(item.ref) },
                              onMiddle: { if !item.ref.isPlaceholder { onPreviewClose(item.ref) } })
         }
+        // #227: dragging a preview onto a rail tile moves its window there, like dragging a tab.
+        // Kept inside the × and hover overlays so × clicks never start a drag and hover stays active.
+        .draggable(draggedPayload(for: item.ref))
         // #203: the hovered preview's ×, as on a tab (#180): its window closes, the card follows.
         .overlay(alignment: .topTrailing) {
             if highlighted == item.ref, !item.ref.isPlaceholder {
@@ -186,6 +192,11 @@ struct RailHoverCard: View {
         // #222: outside the ×, so pointing at it is still hovering the preview. Inside, the × took
         // the hover, the preview lost it, and the × went with the highlight before it was clicked.
         .onHover { onHoverPreview(item.ref, $0) }
+    }
+
+    private func draggedPayload(for ref: SpacialShellProtocol.WindowRef) -> DraggedWindow {
+        onPreviewDragBegan(ref)
+        return DraggedWindow(ref: ref)
     }
 }
 

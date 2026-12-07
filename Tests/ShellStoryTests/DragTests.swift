@@ -4,6 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 @testable import SpacialShellUI
 @testable import SpacialShellKit
+import SpacialShellProtocol
 
 /// Does a tab drag actually reach the rail?
 ///
@@ -124,5 +125,45 @@ import UniformTypeIdentifiers
             #expect(t.supertypes.isEmpty, "macOS started honouring conformingTo — a private type is viable again")
             #expect(!t.conforms(to: .data))
         }
+    }
+
+    /// #227: draggable preview tiles in `RailHoverCard` mount cleanly inside `PanelWindow` without
+    /// layout/lint issues and never evaluate `onPreviewDragBegan` during view rendering or layout.
+    @Test func hoverCardPreviewsMountCleanlyWithoutTriggeringDragPayloadOnRender() {
+        var dragBeganRefs: [SpacialShellProtocol.WindowRef] = []
+        let w1 = SpacialShellProtocol.WindowRef(id: 11, pid: 1)
+        let w2 = SpacialShellProtocol.WindowRef(id: 12, pid: 2)
+        let w3 = SpacialShellProtocol.WindowRef(id: 13, pid: 3)
+        let previewImage = NSImage(size: NSSize(width: 148, height: 92))
+        let item1 = WindowPreviewItem(ref: w1, name: "Safari", icon: nil, image: previewImage)
+        let item2 = WindowPreviewItem(ref: w2, name: "Terminal", icon: nil, image: nil)
+        let item3 = WindowPreviewItem(ref: w3, name: "Finder", icon: nil, image: previewImage)
+
+        let cards: [(name: String, card: RailHoverCard)] = [
+            ("single-preview", RailHoverCard(
+                title: "Web", subtitle: "1 window",
+                content: .previews([item1]),
+                onGrantAccess: {},
+                highlighted: w1,
+                onPreviewDragBegan: { dragBeganRefs.append($0) })),
+            ("grid-previews", RailHoverCard(
+                title: "Code", subtitle: "3 windows",
+                content: .previews([item1, item2, item3]),
+                onGrantAccess: {},
+                highlighted: w2,
+                onPreviewDragBegan: { dragBeganRefs.append($0) })),
+        ]
+
+        for (name, card) in cards {
+            let panel = PanelWindow()
+            let host = NSHostingView(rootView: card)
+            let size = host.fittingSize
+            panel.setFrame(NSRect(origin: .zero, size: size), display: false)
+            _ = mount(card, in: panel, size: size)
+            let issues = LayoutLint.issues(in: panel.contentView!, story: "drag-preview-\(name)")
+            #expect(issues.isEmpty, "LayoutLint issues for \(name): \(issues)")
+        }
+
+        #expect(dragBeganRefs.isEmpty, "onPreviewDragBegan must only run when a drag starts, never during render")
     }
 }
