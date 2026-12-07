@@ -12,6 +12,9 @@ import Foundation
 public struct WindowEchoes: Sendable {
     /// Frames and origins we asked for and have not heard back.
     private var intents = IntentSet()
+    /// #240: when a `setFrame` write matches on `.resized` (or `.moved`), macOS routinely delivers
+    /// the complementary `.moved` (or `.resized`) callback at the exact same target frame right after.
+    private var pairedEcho: [WindowRef: (frame: CGRect, firstEvent: Context.Event)] = [:]
     /// #125: windows that came back smaller (#164: or bigger) than the tile we asked for; the
     /// reconciler centres them.
     public private(set) var refused: [WindowRef: Refusal] = [:]
@@ -121,13 +124,23 @@ public struct WindowEchoes: Sendable {
                 learned.append(.refusalSuspected(refusal))
             }
             intents.forget(r)
+            pairedEcho[r] = nil
         } else if intents.matches(r, frame: f) {
             suspected[r] = nil
+            pairedEcho[r] = (f, c.event)
             return Verdict(learned: learned, action: .ownEcho)
+        } else if let paired = pairedEcho[r] {
+            pairedEcho[r] = nil
+            if paired.firstEvent != c.event, Reconciler.approx(paired.frame, f) {
+                return Verdict(learned: learned, action: .ownEcho)
+            }
         }
-        // #113: the grabbed border's windows are being laid out move by move (and a press on a
-        // window's own resize handle resizes it natively); the release settles them.
         if c.locked || c.grabbing { return Verdict(learned: learned, action: .hold) }
+        // #240: a duplicate `.moved` notification reporting the exact frame already observed (when
+        // no drag is active and no refusal/sheet was just learned) is a no-op echo, not a foreign move.
+        if c.event == .moved, c.dragging == nil, learned.isEmpty, let was = c.was, Reconciler.approx(was, f) {
+            return Verdict(learned: [], action: .ownEcho)
+        }
         if c.event == .moved, let start = drag(r, to: f, c) { return Verdict(learned: learned, action: .drag(start: start)) }
         if c.event == .moved, let (d, ws) = rehome(r, to: f, c) { return Verdict(learned: learned, action: .rehome(display: d, workspace: ws)) }
         if pinned { return Verdict(learned: learned, action: .moveOwner) }
@@ -136,7 +149,7 @@ public struct WindowEchoes: Sendable {
     }
 
     /// A write the store is about to make: its echo will be ours.
-    public mutating func record(_ w: Write) { intents.record(w) }
+    public mutating func record(_ w: Write) { pairedEcho.removeAll(); intents.record(w) }
 
     /// #165: a first placement of an attached window, from where it was to `to`, is also the test
     /// of whether it moves. Nothing to test when it was never seen or is already there.
@@ -163,7 +176,7 @@ public struct WindowEchoes: Sendable {
 
     /// `r` vanished or was retired: nothing learned about it outlives it.
     public mutating func forget(_ r: WindowRef) {
-        intents.forget(r); refused[r] = nil; suspected[r] = nil; probes[r] = nil; unmovable.remove(r)
+        intents.forget(r); pairedEcho[r] = nil; refused[r] = nil; suspected[r] = nil; probes[r] = nil; unmovable.remove(r)
     }
 
     // MARK: - the hand

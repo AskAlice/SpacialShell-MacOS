@@ -54,8 +54,11 @@ public enum CommandRunner {
             let at = position ?? w.screens[dest.screen]!.workspaces[dest.index].windows.count
             w.screens[dest.screen]!.workspaces[dest.index].windows.insert(contentsOf: group, at: at)
             w.screens[dest.screen]!.workspaces[dest.index].floating.formUnion(group.filter(source.floating.contains))
-            if !ref.isPlaceholder { w.screens[dest.screen]!.workspaces[dest.index].anchor = ref }
+            if !ref.isPlaceholder, !source.floating.contains(ref) || w.screens[dest.screen]!.workspaces[dest.index].anchor == nil {
+                w.screens[dest.screen]!.workspaces[dest.index].anchor = ref
+            }
             if follow {
+                if w.screens[dest.screen]?.activeIndex != dest.index { leaveFullscreen(on: dest.screen) }
                 w.rememberActive(on: dest.screen, before: dest.index)
                 w.screens[dest.screen]!.activeIndex = dest.index
                 w.focus = Focus(screen: dest.screen, window: moved)
@@ -118,7 +121,13 @@ public enum CommandRunner {
 
         func setFocus(_ ref: WindowRef?) {
             w.focus.window = ref
-            if let ref { w.screens[w.focus.screen]!.workspaces[w.screens[w.focus.screen]!.activeIndex].anchor = ref; effects.append(.focus(ref)) }
+            if let ref {
+                let ws = w.screens[w.focus.screen]!.workspaces[w.screens[w.focus.screen]!.activeIndex]
+                if !ws.floating.contains(ref) || ws.anchor == nil {
+                    w.screens[w.focus.screen]!.workspaces[w.screens[w.focus.screen]!.activeIndex].anchor = ref
+                }
+                effects.append(.focus(ref))
+            }
         }
 
         /// Activate a row and land on it. #50: a row whose windows are all minimized or app-hidden
@@ -187,9 +196,15 @@ public enum CommandRunner {
             effects.append(.close(f))
 
         case .moveWindow(let dir):
-            guard let f = w.focus.window, var ws = Optional(screen.active), let i = ws.windows.firstIndex(of: f) else { return fail(.noFocusedWindow) }
-            let j = dir == .right ? i + 1 : i - 1
-            guard (0..<ws.windows.count).contains(j) else {
+            guard let rawFocus = w.focus.window else { return fail(.noFocusedWindow) }
+            let f = w.root(of: rawFocus)
+            var ws = screen.active
+            let rowTabs = ws.windows.filter { r in
+                w.owner(of: r) == nil && !r.isPlaceholder
+            }
+            guard let ti = rowTabs.firstIndex(of: f) else { return fail(.noFocusedWindow) }
+            let tj = dir == .right ? ti + 1 : ti - 1
+            guard rowTabs.indices.contains(tj) else {
                 // Decision 2026-09-14 (#33): past the edge of its row the window spills onto the
                 // neighbouring display, landing at the near end of its active row. The outermost
                 // display has no neighbour that way, so there it stays a no-op.
@@ -197,11 +212,20 @@ public enum CommandRunner {
                 let n = dir == .right ? k + 1 : k - 1
                 guard w.screenOrder.indices.contains(n) else { return noop("already at the \(dir == .right ? "right" : "left") edge") }
                 let target = w.screenOrder[n]
-                guard move(f, to: (target, w.screens[target]!.activeIndex), at: dir == .right ? 0 : nil) else { return (w, []) }
-                effects.append(.focus(f)); effects.append(.relayout)
+                guard move(rawFocus, to: (target, w.screens[target]!.activeIndex), at: dir == .right ? 0 : nil) else { return (w, []) }
+                effects.append(.focus(rawFocus)); effects.append(.relayout)
                 return (w, effects)
             }
-            ws.windows.swapAt(i, j)
+            let neighbor = rowTabs[tj]
+            let group = [f] + ws.windows.filter { $0 != f && w.root(of: $0) == f }
+            ws.windows.removeAll { group.contains($0) }
+            if dir == .left, let ni = ws.windows.firstIndex(of: neighbor) {
+                ws.windows.insert(contentsOf: group, at: ni)
+            } else if let ni = ws.windows.lastIndex(where: { $0 == neighbor || w.root(of: $0) == neighbor }) {
+                ws.windows.insert(contentsOf: group, at: ni + 1)
+            } else {
+                ws.windows.append(contentsOf: group)
+            }
             // `maximize` paints only the focused window (LayoutEngine), and the focus travels with
             // the window as it moves — so the same window stays on screen at the same rect and the
             // move is invisible, however real it is in the row. The verb means "put this beside
@@ -210,7 +234,8 @@ public enum CommandRunner {
             // #9 generalises "maximize" to "any layout that shows fewer than two here" (a one-zone
             // drawn layout gets the same courtesy).
             // Placed after the bounds guard: a refused move must change nothing, layout included.
-            if LayoutEngine.capacity(env.layouts.resolve(ws.layout).def, count: ws.windows.count) < 2 { ws.layout = .split }
+            let liveTileCount = ws.windows.filter { !$0.isPlaceholder }.count
+            if LayoutEngine.capacity(env.layouts.resolve(ws.layout).def, count: max(liveTileCount, 2)) < 2 { ws.layout = .split }
             w.screens[sid]!.workspaces[screen.activeIndex] = ws
             effects.append(.relayout)
 
@@ -354,10 +379,13 @@ public enum CommandRunner {
             // a visible control that silently no-ops was the bug. `hidden` is cleared here so focus
             // lands on something the model calls visible (invariant 5); the backend makes it true.
             if w.hidden.contains(r) { w.hidden.remove(r); effects.append(.unhide(r)) }
+            if w.screens[loc.screen]?.activeIndex != loc.index { leaveFullscreen(on: loc.screen) }
             w.focus.screen = loc.screen
             w.activate(index: loc.index, on: loc.screen)
             w.focus.window = r
-            w.screens[loc.screen]!.workspaces[loc.index].anchor = r
+            if !w.screens[loc.screen]!.workspaces[loc.index].floating.contains(r) || w.screens[loc.screen]!.workspaces[loc.index].anchor == nil {
+                w.screens[loc.screen]!.workspaces[loc.index].anchor = r
+            }
             w.normalize()
             effects.append(.focus(r)); effects.append(.relayout)
 
@@ -559,7 +587,9 @@ public enum CommandRunner {
             setFocus(r); effects.append(.relayout)
 
         case .toggleFloat:
-            guard let f = w.focus.window, screen.active.windows.contains(f) else { return fail(.noFocusedWindow) }
+            guard let raw = w.focus.window else { return fail(.noFocusedWindow) }
+            let f = w.root(of: raw)
+            guard screen.active.windows.contains(f) else { return fail(.noFocusedWindow) }
             w.setFloating(f, !screen.active.floating.contains(f))
             w.normalize()
             effects.append(.relayout)
@@ -570,7 +600,9 @@ public enum CommandRunner {
             effects.append(.relayout)
 
         case .togglePin:
-            guard let f = w.focus.window, screen.active.windows.contains(f) else { return fail(.noFocusedWindow) }
+            guard let raw = w.focus.window else { return fail(.noFocusedWindow) }
+            let f = w.root(of: raw)
+            guard screen.active.windows.contains(f) else { return fail(.noFocusedWindow) }
             return step(.togglePinRef(f), on: w, in: env, why: &why)
 
         case .toggleFloatRef(let r):
@@ -605,9 +637,20 @@ public enum CommandRunner {
             let gone = s.workspaces[loc.index]
             let wasActive = loc.index == s.activeIndex
             let keep = wasActive ? s.workspaces[into].id : s.active.id
-            s.workspaces[into].windows += gone.windows
-            s.workspaces[into].floating.formUnion(gone.floating)
-            if wasActive, let a = gone.anchor { s.workspaces[into].anchor = a }
+            // #243: unseen #216 placeholders in a removed workspace are dropped rather than merged
+            // into the neighbour / trailing "+" row (which would recreate an immortal 0-window row).
+            var surviving: [WindowRef] = []
+            for r in gone.windows {
+                if r.isPlaceholder {
+                    w.placeholders[r] = nil
+                    w.pinnedTabs.remove(r)
+                } else {
+                    surviving.append(r)
+                }
+            }
+            s.workspaces[into].windows += surviving
+            s.workspaces[into].floating.formUnion(gone.floating.intersection(surviving))
+            if wasActive, let a = gone.anchor, surviving.contains(a) { s.workspaces[into].anchor = a }
             s.workspaces.remove(at: loc.index)
             s.activeIndex = s.workspaces.firstIndex { $0.id == keep }!
             w.screens[loc.screen] = s

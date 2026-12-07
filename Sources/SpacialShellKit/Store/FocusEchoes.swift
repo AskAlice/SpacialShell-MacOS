@@ -93,6 +93,10 @@ public struct FocusEchoes: Sendable {
     /// #84: a command just moved the model's focus to `f`.
     public mutating func commanded(_ f: WindowRef) { commandedFocus = (f, now()) }
 
+    /// #240: clears `lastRaised` when the model moves to an empty workspace (`focus.window == nil`),
+    /// when a raise fails, or when the user clicks an already-focused tab to bring an obscured window forward.
+    public mutating func clearLastRaised() { lastRaised = nil }
+
     /// A key press, a click, or a swipe: the human is at the keyboard or the mouse.
     public mutating func humanInput() { lastHumanInput = now() }
 
@@ -135,7 +139,11 @@ public struct FocusEchoes: Sendable {
     /// that back like any other activation; acting on it would raise again, and again. Nothing is
     /// lost by ignoring it: the app we just raised is the one already on screen.
     public mutating func activationReported(pid: Int32, world: World) -> Verdict {
-        if Self.consume(&pendingActivation, now: now(), { $0.pid == pid }) || pid == lastRaised?.pid { return .ownEcho }
+        if Self.consume(&pendingActivation, now: now(), { $0.pid == pid }) { return .ownEcho }
+        if pid == lastRaised?.pid {
+            if world.focus.window?.pid == pid { return .ownEcho }
+            lastRaised = nil
+        }
         // The fullscreen window's own app activating is no Space switch, and the store's check
         // already finds it on screen; only another app can pull the user out.
         if let fs = Self.fullscreenInFront(world), fs.pid != pid, pid != ownPid, !humanRecently { return .intrusion(behind: fs) }

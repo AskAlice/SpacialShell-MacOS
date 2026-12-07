@@ -42,12 +42,17 @@ public struct WindowSnapshot: Equatable, Sendable {
     /// AX subrole is `AXStandardWindow`: an app's main window, not an alert, sheet or panel.
     /// `[[tile]]` promotes only these (#89: System Settings' "Quit & Reopen" alert became a tab).
     public let isStandard: Bool
+    /// #27, #236: when non-nil, this window is a background native macOS tab sharing the physical
+    /// window of `nativeTabOf` (the group's oldest tab). Config rules must not promote it, merging
+    /// demotes it out of its workspace without parking, and focus on it routes to its leader.
+    public var nativeTabOf: WindowRef?
     public init(ref: WindowRef, frame: CGRect, title: String, bundleID: String?, kind: WindowKind, parent: WindowRef?, isMinimized: Bool, isFullscreen: Bool,
-                onActiveSpace: Bool = true, isStandard: Bool = true) {
+                onActiveSpace: Bool = true, isStandard: Bool = true, nativeTabOf: WindowRef? = nil) {
         self.ref = ref; self.frame = frame; self.title = title; self.bundleID = bundleID; self.kind = kind
         self.parent = parent; self.isMinimized = isMinimized; self.isFullscreen = isFullscreen
         self.onActiveSpace = onActiveSpace
         self.isStandard = isStandard
+        self.nativeTabOf = nativeTabOf
     }
 }
 

@@ -74,4 +74,67 @@ extension WorldStoreTests {
         #expect(grouped.location(of: a)?.screen == "D1")
         #expect(grouped.invariantViolations().isEmpty)
     }
+
+    /// #229: FL Studio's custom-chrome windows float in the Media row (despite Info.plist declaring
+    /// utilities), keep their native positions (preserving plugin wrapper + UI alignment and
+    /// detached panel placement), park/unpark together on workspace switches, and clamp only if
+    /// opened off-screen.
+    @Test func flStudioLandsInMediaPreservesPairedPluginPositionsAndParksTogether() async {
+        let fl = "com.image-line.flstudio"
+        let main = WindowRef(id: 10, pid: 10)
+        let wrapper = WindowRef(id: 11, pid: 10)
+        let plugin = WindowRef(id: 12, pid: 10)
+        let offscreen = WindowRef(id: 13, pid: 10)
+        let mainFrame = CGRect(x: 0, y: 25, width: 1000, height: 675)
+        let wrapperFrame = CGRect(x: 113, y: 120, width: 574, height: 480)
+        let pluginFrame = CGRect(x: 120, y: 148, width: 560, height: 445)
+        let offscreenFrame = CGRect(x: 900, y: 600, width: 300, height: 200)
+        func flWin(_ r: WindowRef, _ f: CGRect, title: String = "") -> WindowSnapshot {
+            WindowSnapshot(ref: r, frame: f, title: title, bundleID: fl, kind: .float, parent: nil,
+                           isMinimized: false, isFullscreen: false, isStandard: false)
+        }
+        let s = Snapshot(
+            displays: [d1],
+            apps: [AppInfo(pid: 10, bundleID: fl, isHidden: false, systemCategory: "public.app-category.utilities", name: "FL Studio")],
+            windows: [
+                flWin(wrapper, wrapperFrame),
+                flWin(plugin, pluginFrame),
+                flWin(main, mainFrame, title: "FL Studio 2026"),
+            ],
+            focused: plugin,
+        )
+        let (store, be) = await make(s, config: routing())
+        let world = await store.world
+        let row = world.workspace(containing: main)
+        #expect(row?.category == .media)
+        #expect(world.workspace(containing: wrapper)?.id == row?.id)
+        #expect(world.workspace(containing: plugin)?.id == row?.id)
+        #expect(await be.frames[main] == mainFrame)
+        #expect(await be.frames[wrapper] == wrapperFrame)
+        #expect(await be.frames[plugin] == pluginFrame)
+
+        // Switching away parks all FL Studio windows; switching back restores their exact frames.
+        await be.reset()
+        await store.run(.focusWorkspace(.down))
+        #expect(await be.calls.contains(where: { if case .setPosition(main, _) = $0 { true } else { false } }))
+        #expect(await be.calls.contains(where: { if case .setPosition(wrapper, _) = $0 { true } else { false } }))
+        #expect(await be.calls.contains(where: { if case .setPosition(plugin, _) = $0 { true } else { false } }))
+        await be.reset()
+        await store.run(.focusWorkspace(.up))
+        #expect(await be.frames[main] == mainFrame)
+        #expect(await be.frames[wrapper] == wrapperFrame)
+        #expect(await be.frames[plugin] == pluginFrame)
+
+        // An off-screen FL Studio window is clamped back inside the display without moving the others.
+        await be.open(offscreen, at: offscreenFrame)
+        await store.apply(.snapshot(Snapshot(
+            displays: [d1],
+            apps: s.apps,
+            windows: s.windows + [flWin(offscreen, offscreenFrame)],
+            focused: offscreen,
+        )))
+        #expect(await be.frames[offscreen] == CGRect(x: 700, y: 500, width: 300, height: 200))
+        #expect(await be.frames[wrapper] == wrapperFrame)
+        #expect(await be.frames[plugin] == pluginFrame)
+    }
 }

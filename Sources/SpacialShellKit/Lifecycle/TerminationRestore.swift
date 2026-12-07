@@ -18,8 +18,19 @@ public enum TerminationRestore {
     ///
     /// Only parked windows move: a tiled window is already where the user can reach it.
     public static func frames(world: World, displays: [DisplayInfo], observed: [WindowRef: CGRect],
-                              stranded: [WindowRef: CGRect], parked: Set<WindowRef>) -> [WindowRef: CGRect] {
-        guard let main = displays.first(where: \.isMain) ?? displays.first else { return [:] }
+                              stranded: [WindowRef: CGRect], parked: Set<WindowRef>,
+                              prePark: [WindowRef: CGRect] = [:]) -> [WindowRef: CGRect] {
+        let validMain = displays.first { $0.isMain && $0.visibleFrame.width > 0 && $0.visibleFrame.height > 0 }
+            ?? displays.first { $0.visibleFrame.width > 0 && $0.visibleFrame.height > 0 }
+        guard let main = validMain else {
+            // #235: when displays are offline/empty at quit, restore any saved `prePark`/`stranded`
+            // frames we have; with none, return `[:]` cleanly.
+            var out: [WindowRef: CGRect] = stranded
+            for ref in parked {
+                if let pre = prePark[ref] { out[ref] = pre }
+            }
+            return out
+        }
         func centred(_ size: CGSize, on display: DisplayInfo) -> CGRect {
             let visible = display.visibleFrame
             return Reconciler.centered(size: CGSize(width: min(size.width, visible.width), height: min(size.height, visible.height)),
@@ -28,7 +39,9 @@ public enum TerminationRestore {
         var out: [WindowRef: CGRect] = [:]
         for (ref, frame) in stranded { out[ref] = centred(frame.size, on: main) }
         for ref in parked {
-            let display = world.screenContaining(ref).flatMap { id in displays.first { $0.id == id } } ?? main
+            let display = world.screenContaining(ref).flatMap { id in
+                displays.first { $0.id == id && $0.visibleFrame.width > 0 && $0.visibleFrame.height > 0 }
+            } ?? main
             out[ref] = centred(observed[ref]?.size ?? fallbackSize, on: display)
         }
         return out

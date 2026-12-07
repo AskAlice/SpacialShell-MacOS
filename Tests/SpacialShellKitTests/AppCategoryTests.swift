@@ -20,6 +20,12 @@ import Testing
         #expect(AppCategories.fromSystem("public.app-category.developer-tools") != .terminal)
     }
 
+    /// #229: FL Studio declares `public.app-category.utilities` in Info.plist; it belongs in Media.
+    @Test func flStudioIsMediaDespiteItsSystemCategory() {
+        #expect(AppCategories.category(bundleID: "com.image-line.flstudio",
+                                       systemCategory: "public.app-category.utilities") == .media)
+    }
+
     @Test func systemCategoryIsTheFallbackForUnknownApps() {
         #expect(AppCategories.category(bundleID: "com.example.Unheard",
                                        systemCategory: "public.app-category.developer-tools") == .coding)

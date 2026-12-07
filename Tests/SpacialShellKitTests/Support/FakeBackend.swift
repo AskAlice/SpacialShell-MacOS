@@ -14,8 +14,11 @@ actor FakeBackend: WindowBackend {
     /// the write gate suspends the Nth write so a test can interleave another store call mid-plan.
     var failWrites: Set<WindowRef> = []
     var failRaises: Set<WindowRef> = []
+    var failCloses: Set<WindowRef> = []
     var writeGate: CheckedContinuation<Void, Never>?
     var gateOnWriteNumber: Int?
+    var closeGate: CheckedContinuation<Void, Never>?
+    var gateNextClose = false
     private var writeCount = 0
 
     init(snapshot: Snapshot) {
@@ -45,7 +48,15 @@ actor FakeBackend: WindowBackend {
         calls.append(.raiseWithoutActivating(ref))
         return .success(())
     }
-    func close(_ ref: WindowRef) -> Result<Void, BackendError> { calls.append(.close(ref)); return .success(()) }
+    func close(_ ref: WindowRef) async -> Result<Void, BackendError> {
+        if gateNextClose {
+            gateNextClose = false
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in closeGate = c }
+        }
+        calls.append(.close(ref))
+        if failCloses.contains(ref) { return .failure(.notFound) }
+        return .success(())
+    }
     func setFullscreen(_ ref: WindowRef, _ on: Bool) -> Result<Void, BackendError> {
         calls.append(.setFullscreen(ref, on))
         if failWrites.contains(ref) { return .failure(.ax(-25200)) }
@@ -93,6 +104,12 @@ actor FakeBackend: WindowBackend {
     /// Fail only `raise` for this window — what a window in another Space, or an app mid-transition,
     /// does in reality (spec §11 as amended 2026-09-15).
     func failRaise(_ ref: WindowRef) { failRaises.insert(ref) }
+    func failClose(_ ref: WindowRef) { failCloses.insert(ref) }
+    func clearFailures() { failWrites.removeAll(); failRaises.removeAll(); failCloses.removeAll() }
+    func armCloseGate() { gateNextClose = true }
+    func isCloseGateArmed() -> Bool { closeGate != nil }
+    func releaseCloseGate() { let c = closeGate; closeGate = nil; c?.resume() }
+    func setSnapshot(_ s: Snapshot) { snapshot = s }
     /// Suspend the `n`th write (1-based, counted from the last `reset()`) until `releaseGate()`.
     func armGate(onWriteNumber n: Int) { gateOnWriteNumber = n }
     func isGateArmed() -> Bool { writeGate != nil }

@@ -95,7 +95,12 @@ extension World {
         }
         let wsIndex = index ?? screens[target]!.activeIndex
         var ws = screens[target]!.workspaces[wsIndex]
-        if let p = parent, let pi = ws.windows.firstIndex(of: p) { ws.windows.insert(w, at: pi + 1) } else { ws.windows.append(w) }
+        if let p = parent, let pi = ws.windows.firstIndex(of: p) {
+            let after = ws.windows.lastIndex { $0 == p || parents[$0] == p } ?? pi
+            ws.windows.insert(w, at: after + 1)
+        } else {
+            ws.windows.append(w)
+        }
         if kind == .float { ws.floating.insert(w) }
         screens[target]!.workspaces[wsIndex] = ws
         if focus.window == nil, target == focus.screen, wsIndex == screens[target]!.activeIndex { focus.window = w }
@@ -234,11 +239,20 @@ extension World {
         parents = parents.filter { $0.value != w }
         if let loc = location(of: w) {
             var ws = screens[loc.screen]!.workspaces[loc.index]
+            if ws.splitStart == w {
+                let row = tiled(in: ws)
+                if let si = row.firstIndex(of: w) {
+                    ws.splitStart = si + 1 < row.count ? row[si + 1] : (si > 0 ? row[si - 1] : nil)
+                }
+            }
             // #134: a closed sheet hands focus back to the window it was on; anything else to the
             // row's most recent window (#137), else its neighbour.
             if focus.window == w { focus.window = owner.flatMap { hidden.contains($0) ? nil : $0 } ?? successor(of: w, in: ws) }
             ws.windows.removeAll { $0 == w }; ws.floating.remove(w)
-            if ws.anchor == w { ws.anchor = focus.window.flatMap { ws.windows.contains($0) ? $0 : nil } ?? ws.windows.first }
+            if ws.anchor == w {
+                ws.anchor = focus.window.flatMap { ws.windows.contains($0) && !ws.floating.contains($0) ? $0 : nil }
+                    ?? tiled(in: ws).first ?? ws.windows.first { !$0.isPlaceholder }
+            }
             screens[loc.screen]!.workspaces[loc.index] = ws
         } else if focus.window == w { focus.window = nil }
         normalize()
@@ -284,7 +298,8 @@ extension World {
         screens[screen] = s
         if focus.screen == screen {
             let vis = visible(in: s.active)
-            focus.window = s.active.anchor.flatMap { vis.contains($0) ? $0 : nil } ?? vis.first
+            let lastFloat = s.active.focusHistory.first.flatMap { s.active.floating.contains($0) && vis.contains($0) ? $0 : nil }
+            focus.window = lastFloat ?? s.active.anchor.flatMap { vis.contains($0) ? $0 : nil } ?? vis.first
         }
         normalize()
     }
@@ -358,11 +373,17 @@ extension World {
             s.workspaces = kept
             s.activeIndex = kept.firstIndex { $0.id == activeId } ?? min(s.activeIndex, kept.count - 1)
             if let p = s.previous, !kept.contains(where: { $0.id == p }) { s.previous = nil }   // #106
-            for i in kept.indices {
-                if let a = kept[i].anchor, !kept[i].windows.contains(a) || a.isPlaceholder { s.workspaces[i].anchor = nil }
+        for i in kept.indices {
+                if let a = kept[i].anchor,
+                   !kept[i].windows.contains(a) || a.isPlaceholder
+                    || (kept[i].floating.contains(a) && !tiled(in: kept[i]).isEmpty) {
+                    s.workspaces[i].anchor = nil
+                }
                 // #137: history holds only windows still in this row.
                 s.workspaces[i].focusHistory.removeAll { !kept[i].windows.contains($0) || $0.isPlaceholder }
-                if s.workspaces[i].anchor == nil { s.workspaces[i].anchor = tiled(in: s.workspaces[i]).first }
+                if s.workspaces[i].anchor == nil {
+                    s.workspaces[i].anchor = tiled(in: s.workspaces[i]).first ?? s.workspaces[i].windows.first { !$0.isPlaceholder }
+                }
             }
             screens[id] = s
         }
@@ -371,8 +392,14 @@ extension World {
         let vis = visible(in: fs.active)
         if let w = focus.window, !(vis.contains(w) || ephemeral.contains(w)) { focus.window = nil }
         if focus.window == nil { focus.window = fs.active.anchor.flatMap { vis.contains($0) ? $0 : nil } ?? vis.first }
-        // #134: a focused sheet anchors its owner, so the layout's page stays on the owner's tile.
-        if let w = focus.window, vis.contains(w) { screens[focus.screen]!.workspaces[fs.activeIndex].anchor = root(of: w) }
+        // #134, #238: a focused sheet anchors its owner, so the layout's page stays on the owner's
+        // tile; a standalone floating window leaves the tiled anchor untouched unless there are no tiles.
+        if let w = focus.window, vis.contains(w) {
+            let r = root(of: w)
+            if !fs.active.floating.contains(r) || tiled(in: fs.active).isEmpty {
+                screens[focus.screen]!.workspaces[fs.activeIndex].anchor = r
+            }
+        }
         noteFocus()
     }
 

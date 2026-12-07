@@ -40,10 +40,13 @@ public enum Resize {
     /// #178: how close to the largest it can get a split tile has to be to count as "basically
     /// maximized". See `maximizeAt`.
     public static let maximizeMargin = 0.02
-    /// #178: the share of an axis with `lines` interior lines at which one tile counts as basically
+    /// #178, #240: the share of an axis with `lines` interior lines at which one tile counts as basically
     /// maximized: the most the `minPortion` floor on every other tile lets it reach, less
-    /// `maximizeMargin`. 0.88 with two columns, 0.78 with three.
-    public static func maximizeAt(lines: Int) -> Double { 1 - Double(lines) * minPortion - maximizeMargin }
+    /// `maximizeMargin` (`0.88` with two columns, `0.78` with three), floored at `0.75` so 4–6 column
+    /// splits never collapse to maximize when a column is only half the screen (`0.48` at 6 columns).
+    public static func maximizeAt(lines: Int) -> Double {
+        max(0.75, 1 - Double(lines) * minPortion - maximizeMargin)
+    }
     static let eps = 1e-9
 
     /// The page a workspace is showing, as the resize model sees it.

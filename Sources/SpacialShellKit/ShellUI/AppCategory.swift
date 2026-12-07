@@ -86,6 +86,7 @@ public enum AppCategories {
         "org.videolan.vlc": .media,
         "com.spotify.client": .media,
         "io.mpv": .media,
+        "com.image-line.flstudio": .media,            // #229: declares `utilities` in Info.plist
         // The user's order puts these together after media (#74). Apple files Finder under no
         // category and System Settings under utilities only sometimes, so they are stated here.
         "com.apple.finder": .utilities,

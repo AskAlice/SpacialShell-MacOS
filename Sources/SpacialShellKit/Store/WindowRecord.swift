@@ -38,16 +38,17 @@ struct WindowRecord: Equatable, Sendable {
     var stranded: CGRect?
 
     /// `wentAway`: seen on another Space since retirement; coming back is a change too (#55).
-    struct Retired: Equatable, Sendable { var frame: CGRect; var fullscreen: Bool; var wentAway = false }
+    /// `kind`: #235 — preserves `.float` vs `.tile` across retirement so `revive` restores floating windows as floating.
+    struct Retired: Equatable, Sendable { var frame: CGRect; var fullscreen: Bool; var wentAway = false; var kind: WindowKind = .tile }
 
     /// Spec §11: retired to `ignored`. The reconciler no longer places it, so everything learned
     /// from placing it goes; who it is stays (its app, title and last seen frame), with what brings
     /// it back and, retired while parked, where the termination restore puts it. Built from what is
     /// kept, so a new field is dropped here unless it is named.
-    mutating func retire(fullscreen: Bool) {
+    mutating func retire(fullscreen: Bool, kind: WindowKind = .tile) {
         var kept = WindowRecord(bundleID: bundleID, title: title, lastSeen: lastSeen, stranded: stranded)
         if parked, let frame = prePark ?? observed { kept.stranded = frame }
-        kept.retired = Retired(frame: lastSeen ?? observed ?? .zero, fullscreen: fullscreen)
+        kept.retired = Retired(frame: lastSeen ?? observed ?? .zero, fullscreen: fullscreen, kind: kind)
         self = kept
     }
 }
@@ -57,22 +58,44 @@ struct WindowRecord: Equatable, Sendable {
 /// whole-table views are what the reconciler, the snapshot and the termination restore read.
 struct WindowRecords: Sendable {
     private var byRef: [WindowRef: WindowRecord] = [:]
+    private(set) var version: UInt64 = 0
+    private(set) var observed: [WindowRef: CGRect] = [:]
+    private(set) var prePark: [WindowRef: CGRect] = [:]
+    private(set) var parked: Set<WindowRef> = []
+    private(set) var pendingPopups: [WindowRef: PopupRequest] = [:]
+    private(set) var popups: Set<WindowRef> = []
+    private(set) var bundleIDs: [WindowRef: String] = [:]
+    private(set) var titles: [WindowRef: String] = [:]
+    private(set) var retired: Set<WindowRef> = []
+    private(set) var stranded: [WindowRef: CGRect] = [:]
 
     subscript(r: WindowRef) -> WindowRecord {
         get { byRef[r] ?? WindowRecord() }
-        set { byRef[r] = newValue == WindowRecord() ? nil : newValue }
+        set {
+            let old = byRef[r] ?? WindowRecord()
+            guard newValue != old else { return }
+            version &+= 1
+            byRef[r] = newValue == WindowRecord() ? nil : newValue
+            sync(r, to: newValue)
+        }
     }
 
     /// `r` vanished: nothing about it outlives it.
-    mutating func forget(_ r: WindowRef) { byRef[r] = nil }
+    mutating func forget(_ r: WindowRef) {
+        guard byRef.removeValue(forKey: r) != nil else { return }
+        version &+= 1
+        sync(r, to: WindowRecord())
+    }
 
-    var observed: [WindowRef: CGRect] { byRef.compactMapValues(\.observed) }
-    var prePark: [WindowRef: CGRect] { byRef.compactMapValues(\.prePark) }
-    var parked: Set<WindowRef> { Set(byRef.filter(\.value.parked).keys) }
-    var pendingPopups: [WindowRef: PopupRequest] { byRef.compactMapValues(\.pendingPopup) }
-    var popups: Set<WindowRef> { Set(byRef.filter(\.value.isPopup).keys) }
-    var bundleIDs: [WindowRef: String] { byRef.compactMapValues(\.bundleID) }
-    var titles: [WindowRef: String] { byRef.compactMapValues(\.title) }
-    var retired: Set<WindowRef> { Set(byRef.filter { $0.value.retired != nil }.keys) }
-    var stranded: [WindowRef: CGRect] { byRef.compactMapValues(\.stranded) }
+    private mutating func sync(_ r: WindowRef, to w: WindowRecord) {
+        observed[r] = w.observed
+        prePark[r] = w.prePark
+        if w.parked { parked.insert(r) } else { parked.remove(r) }
+        pendingPopups[r] = w.pendingPopup
+        if w.isPopup { popups.insert(r) } else { popups.remove(r) }
+        bundleIDs[r] = w.bundleID
+        titles[r] = w.title
+        if w.retired != nil { retired.insert(r) } else { retired.remove(r) }
+        stranded[r] = w.stranded
+    }
 }

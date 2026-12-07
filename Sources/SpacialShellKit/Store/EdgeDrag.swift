@@ -184,7 +184,16 @@ struct EdgeDrag {
             guard let screen = s.world.screens[sid], let rect = s.rects[sid] else { continue }
             let ws = screen.active, row = s.world.tiled(in: ws)
             guard let page = Self.page(ws, row, s, rect) else { continue }
-            let frames: [CGRect?] = row.map { if case .frame(let f)? = desired[$0] { f } else { nil } }
+            // #240: derive draggable borders from the layout engine's tile slot frames rather than
+            // refusal-centred window rects (`desired`), so a fixed-size window centred in its tile
+            // never stretches the invisible border hit-zone across hundreds of points.
+            let focused = ws.anchor.flatMap { row.firstIndex(of: $0) } ?? 0
+            let slotFrames = LayoutEngine.frames(s.layouts.resolve(ws.layout).def, count: row.count, focused: focused,
+                                                 in: rect, gap: s.gap, portions: ws.portions, split: ws.split(in: row))
+            let frames: [CGRect?] = row.indices.map { i in
+                guard case .frame? = desired[row[i]], slotFrames.indices.contains(i) else { return nil }
+                return slotFrames[i]
+            }
             borders += Resize.borders(page, frames: frames).map { Border(workspace: ws.id, key: page.key, border: $0) }
         }
         guard let h = hand else { return .nothing }

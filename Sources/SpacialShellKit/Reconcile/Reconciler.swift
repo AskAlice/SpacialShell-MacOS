@@ -62,7 +62,8 @@ public enum Reconciler {
                 let active = i == screen.activeIndex
                 var attached: [(WindowRef, owner: WindowRef)] = []
                 let tiled = world.tiled(in: ws)
-                let focusedIndex = ws.anchor.flatMap { tiled.firstIndex(of: $0) } ?? 0
+                let tiledIndex = Dictionary(uniqueKeysWithValues: tiled.enumerated().map { ($1, $0) })
+                let focusedIndex = ws.anchor.flatMap { tiledIndex[$0] } ?? 0
                 let frames = active ? LayoutEngine.frames(config.layouts.resolve(ws.layout).def, count: tiled.count, focused: focusedIndex, in: rect, gap: config.gap, portions: ws.portions, split: ws.split(in: tiled)) : []
                 for w in ws.windows {
                     // #128: a placeholder has no window — nothing to frame, park or leave alone.
@@ -77,7 +78,13 @@ public enum Reconciler {
                     if !active { out[w] = park(w); continue }
                     if ws.floating.contains(w) {
                         if parkedNow.contains(w) {
-                            let restored = prePark[w] ?? centered(size: observed[w]?.size ?? fallbackSize, in: rect)
+                            let restored: CGRect
+                            if let pre = prePark[w], mostlyOn(pre, displays) == sid {
+                                restored = pre
+                            } else {
+                                let size = (prePark[w] ?? observed[w])?.size ?? fallbackSize
+                                restored = keepInside(centered(size: size, in: rect), visible, topAlignTall: true)
+                            }
                             out[w] = .frame(restored)
                         } else if let o = observed[w], mostlyOn(o, displays) != sid {
                             // The model filed it on this display (a move-to-screen, a spill) but
@@ -88,7 +95,7 @@ public enum Reconciler {
                         } else { out[w] = .untouched }
                         continue
                     }
-                    let ti = tiled.firstIndex(of: w)!
+                    let ti = tiledIndex[w]!
                     out[w] = frames[ti].map { .frame(refused[w]?.fitted(in: $0, bounds: rect) ?? $0) } ?? park(w)
                 }
                 // #134: a sheet keeps its place on its owner — framed, parked or left alone with it,
@@ -117,7 +124,20 @@ public enum Reconciler {
                         let d = offset ?? CGVector(dx: (f.width - size.width) / 2, dy: 0)
                         out[w] = .frame(CGRect(x: f.minX + d.dx, y: f.minY + d.dy, width: size.width, height: size.height))
                     case .parked(let o)?:
-                        out[w] = offset.map { .parked(CGPoint(x: o.x + $0.dx, y: o.y + $0.dy)) } ?? park(w)
+                        // #134, #238: keep the sheet's offset from its owner when parked, clamped
+                        // away from the display interior so negative/positive offsets never bleed
+                        // onto the visible screen.
+                        if let d = offset {
+                            let clampedX = (corner == .bottomRight || corner == .topRight)
+                                ? max(o.x + d.dx, o.x)
+                                : min(o.x + d.dx, o.x)
+                            let clampedY = (corner == .bottomRight || corner == .bottomLeft)
+                                ? max(o.y + d.dy, o.y)
+                                : o.y + d.dy
+                            out[w] = .parked(CGPoint(x: clampedX, y: clampedY))
+                        } else {
+                            out[w] = park(w)
+                        }
                     default:
                         out[w] = .untouched
                     }
