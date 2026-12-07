@@ -5,6 +5,7 @@ import Foundation
 public struct LineFramer: Sendable {
     private let maxLineBytes: Int
     private var buffer = Data()
+    private var overflowed = false
 
     public init(maxLineBytes: Int = IPCProtocol.maxRequestBytes) {
         self.maxLineBytes = maxLineBytes
@@ -12,18 +13,29 @@ public struct LineFramer: Sendable {
 
     public enum Outcome: Sendable, Equatable { case lines([Data]), overflow }
 
-    /// Appends `chunk` and returns whatever complete lines that produced. `.overflow` once the
-    /// buffer passes `maxLineBytes` with no newline — unrecoverable, the caller must close.
+    /// Appends `chunk` and returns whatever complete lines that produced. `.overflow` once a
+    /// line or the buffered remainder passes `maxLineBytes` — unrecoverable, the caller must close.
     public mutating func push(_ chunk: Data) -> Outcome {
+        if overflowed { return .overflow }
         buffer.append(chunk)
         var lines: [Data] = []
         while let nl = buffer.firstIndex(of: 0x0A) {
             var line = buffer[..<nl]
             if line.last == 0x0D { line.removeLast() }
+            if line.count > maxLineBytes {
+                overflowed = true
+                buffer.removeAll(keepingCapacity: false)
+                return .overflow
+            }
             lines.append(Data(line))
             buffer.removeSubrange(...nl)
         }
-        return buffer.count > maxLineBytes ? .overflow : .lines(lines)
+        if buffer.count > maxLineBytes {
+            overflowed = true
+            buffer.removeAll(keepingCapacity: false)
+            return .overflow
+        }
+        return .lines(lines)
     }
 }
 

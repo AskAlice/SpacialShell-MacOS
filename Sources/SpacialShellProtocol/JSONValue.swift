@@ -72,8 +72,8 @@ public enum JSONValue: Codable, Sendable, Equatable, Hashable {
 
     public var intValue: Int? {
         if case .int(let value) = self { return value }
-        if case .double(let value) = self, value.truncatingRemainder(dividingBy: 1) == 0 {
-            return Int(value)
+        if case .double(let value) = self, value.isFinite {
+            return Int(exactly: value)
         }
         return nil
     }

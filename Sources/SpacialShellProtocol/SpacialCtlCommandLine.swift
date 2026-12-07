@@ -37,14 +37,19 @@ public enum SpacialCtlCommandLine {
                            only changes (workspace-activated, focus-changed, window-adopted, ...)
     """
 
+    public static func isHelp(_ args: [String]) -> Bool {
+        args.contains("--help") || args.contains("-h")
+    }
+
     public static func request(_ args: [String]) -> IPCRequest? {
+        guard !isHelp(args) else { return nil }
         switch args.first {
-        case "version": return IPCRequest(id: 1, cmd: "version")
-        case "state": return IPCRequest(id: 1, cmd: "state")
-        case "subscribe": return IPCRequest(id: 1, cmd: "subscribe")
-        case "quit": return IPCRequest(id: 1, cmd: "quit")
-        case "reload": return IPCRequest(id: 1, cmd: "reload")   // #194
-        case "reset-state": return IPCRequest(id: 1, cmd: "reset-state")   // #139
+        case "version" where args.count == 1: return IPCRequest(id: 1, cmd: "version")
+        case "state" where args.count == 1: return IPCRequest(id: 1, cmd: "state")
+        case "subscribe" where args.count == 1: return IPCRequest(id: 1, cmd: "subscribe")
+        case "quit" where args.count == 1: return IPCRequest(id: 1, cmd: "quit")
+        case "reload" where args.count == 1: return IPCRequest(id: 1, cmd: "reload")   // #194
+        case "reset-state" where args.count == 1: return IPCRequest(id: 1, cmd: "reset-state")   // #139
         case "karabiner-rules" where args.count == 1: return IPCRequest(id: 1, cmd: "karabiner-rules")   // #196
         case "karabiner-rules" where args == ["karabiner-rules", "--write"]:
             return IPCRequest(id: 1, cmd: "karabiner-rules", args: ["write": .bool(true)])

@@ -6,6 +6,10 @@ import SpacialShellProtocol
 // Exit codes: 0 ok · 1 daemon returned an error · 2 usage · 3 daemon not reachable.
 
 var args = Array(CommandLine.arguments.dropFirst())
+if SpacialCtlCommandLine.isHelp(args) {
+    print(SpacialCtlCommandLine.usage)
+    exit(0)
+}
 var socketPath = IPCProtocol.defaultSocketPath()
 if args.first == "--socket", args.count >= 2 { socketPath = args[1]; args.removeFirst(2) }
 

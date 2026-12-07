@@ -72,6 +72,28 @@ import Foundation
         #expect(req("set-layout", "grid", "--screen", "D") == nil)
     }
 
+    /// #244: `--help` and `-h` anywhere print usage and never dispatch destructive commands like
+    /// `reset-state`, `quit`, or `reload`; zero-arg subcommands reject trailing arguments.
+    @Test func helpAndExtraArgsNeverExecuteSubcommands() {
+        for flag in ["--help", "-h"] {
+            #expect(SpacialCtlCommandLine.isHelp([flag]))
+            #expect(SpacialCtlCommandLine.isHelp(["reset-state", flag]))
+            #expect(SpacialCtlCommandLine.isHelp(["quit", flag]))
+            #expect(SpacialCtlCommandLine.isHelp(["reload", flag]))
+            #expect(SpacialCtlCommandLine.isHelp(["--socket", "/tmp/s.sock", "reset-state", flag]))
+            #expect(req(flag) == nil)
+            for cmd in ["reset-state", "quit", "reload", "state", "version", "subscribe",
+                        "karabiner-rules", "run", "focus-workspace", "set-layout", "change-layout",
+                        "window-preview", "focus-window", "call"] {
+                #expect(req(cmd, flag) == nil, "\(cmd) \(flag) must not produce an IPCRequest")
+            }
+            #expect(req("call", "quit", flag) == nil)
+        }
+        for cmd in ["reset-state", "quit", "reload", "state", "version", "subscribe", "karabiner-rules"] {
+            #expect(req(cmd, "extra") == nil, "\(cmd) must reject trailing arguments")
+        }
+    }
+
     /// What each subcommand sends survives the codec unchanged.
     @Test func requestsRoundTripTheWire() throws {
         for args in [["quit"], ["focus-workspace", UUID().uuidString], ["call", "set-category", #"{"workspace":"W","category":null}"#]] {

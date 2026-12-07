@@ -46,6 +46,31 @@ import Foundation
         #expect(idValue.uuidValue == id)
         #expect(JSONValue.string("not-a-uuid").uuidValue == nil)
     }
+
+    @Test func intValueHandlesOutOfRangeAndNonFiniteDoublesWithoutTrapping() throws {
+        #expect(JSONValue.double(42.0).intValue == 42)
+        #expect(JSONValue.double(-7.0).intValue == -7)
+        #expect(JSONValue.double(3.5).intValue == nil)
+        #expect(JSONValue.double(9_223_372_036_854_775_808.0).intValue == nil)
+        #expect(JSONValue.double((-9_223_372_036_854_775_808.0).nextDown).intValue == nil)
+        #expect(JSONValue.double(1e20).intValue == nil)
+        #expect(JSONValue.double(-1e20).intValue == nil)
+        #expect(JSONValue.double(.infinity).intValue == nil)
+        #expect(JSONValue.double(-.infinity).intValue == nil)
+        #expect(JSONValue.double(.nan).intValue == nil)
+
+        func decode(_ json: String) throws -> JSONValue {
+            try IPCCodec.decoder.decode(JSONValue.self, from: Data(json.utf8))
+        }
+        #expect(try decode("9223372036854775807").intValue == Int.max)
+        #expect(try decode("-9223372036854775808").intValue == Int.min)
+        #expect(try decode("9223372036854775808").intValue == nil)
+        #expect(try decode("-9223372036854777856").intValue == nil)
+        #expect(try decode("1e20").intValue == nil)
+        #expect(try decode("-1e20").intValue == nil)
+        // -9223372036854775809 overflows Int64 and rounds to -2^63 in IEEE-754 Double; must not trap.
+        _ = try decode("-9223372036854775809").intValue
+    }
 }
 
 @Suite struct IPCMessageTests {
@@ -144,6 +169,25 @@ import Foundation
         // One more byte (still no newline) crosses maxLineBytes -> overflow.
         let overflow = framer.push(Data([0x41]))
         #expect(overflow == .overflow)
+    }
+
+    @Test func oversizeNewlineTerminatedChunkOverflows() {
+        var single = LineFramer(maxLineBytes: 8)
+        #expect(single.push(Data("AAAAAAAAA\n".utf8)) == .overflow)
+        #expect(single.push(Data("ok\n".utf8)) == .overflow)
+
+        var exactLF = LineFramer(maxLineBytes: 8)
+        #expect(exactLF.push(Data("AAAAAAAA\n".utf8)) == .lines([Data("AAAAAAAA".utf8)]))
+
+        var exactCRLF = LineFramer(maxLineBytes: 8)
+        #expect(exactCRLF.push(Data("AAAAAAAA\r\n".utf8)) == .lines([Data("AAAAAAAA".utf8)]))
+
+        var pipelinedValid = LineFramer(maxLineBytes: 8)
+        #expect(pipelinedValid.push(Data("AAAA\nBBBB\nCCCC\n".utf8))
+                == .lines([Data("AAAA".utf8), Data("BBBB".utf8), Data("CCCC".utf8)]))
+
+        var pipelinedOversize = LineFramer(maxLineBytes: 8)
+        #expect(pipelinedOversize.push(Data("ok\nAAAAAAAAA\n".utf8)) == .overflow)
     }
 }
 
